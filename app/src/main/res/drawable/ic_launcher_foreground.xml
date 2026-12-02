@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Watch face at 10:10 with a heart-rate sub-dial, inside the 66dp adaptive-icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Case -->
+    <path
+        android:pathData="M28,54a26,26 0,1 0,52 0a26,26 0,1 0,-52 0z"
+        android:strokeWidth="3.5"
+        android:strokeColor="#2DD4A3" />
+    <!-- Hour markers -->
+    <path
+        android:pathData="M54,31.5V36M76.5,54H72M31.5,54H36"
+        android:strokeWidth="2.4"
+        android:strokeColor="#8E949E"
+        android:strokeLineCap="round" />
+    <!-- Heart-rate sub-dial -->
+    <path
+        android:pathData="M47.5,66.5a6.5,6.5 0,1 0,13 0a6.5,6.5 0,1 0,-13 0z"
+        android:strokeWidth="1.4"
+        android:strokeColor="#3A3F4B" />
+    <path
+        android:pathData="M49.2,66.5h2.4l1.2,-3.2l2.2,6.4l1.3,-3.2h2.5"
+        android:strokeWidth="1.4"
+        android:strokeColor="#F43F5E"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Hands -->
+    <path
+        android:pathData="M54,54L43.6,48"
+        android:strokeWidth="3"
+        android:strokeColor="#F2F3F5"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M54,54L69.6,45"
+        android:strokeWidth="2.2"
+        android:strokeColor="#F2F3F5"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#2DD4A3"
+        android:pathData="M51.6,54a2.4,2.4 0,1 0,4.8 0a2.4,2.4 0,1 0,-4.8 0z" />
+</vector>
