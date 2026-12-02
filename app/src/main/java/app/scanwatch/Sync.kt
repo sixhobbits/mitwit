@@ -3,11 +3,11 @@ package app.scanwatch
 import java.nio.ByteBuffer
 
 /**
- * One sync: authenticate, read battery and the time-series ("vasistas") data, then SYNC_OK.
+ * One sync: authenticate, set the watch clock, read the alarms, battery and the
+ * time-series ("vasistas") data, then SYNC_OK.
  *
- * Read-only towards the watch: it never deletes stored measures, ECGs or events, and
- * never changes watch settings, so the Withings app (if still used) sees everything.
- * Each sync re-reads from the newest timestamp already stored here.
+ * It never deletes stored measures, ECGs or events, so the Withings app (if still used)
+ * sees everything. Each sync re-reads from the newest timestamp already stored here.
  */
 class Sync(
     private val client: WatchClient,
@@ -22,11 +22,14 @@ class Sync(
     }
 
     fun run(secret: String) {
-        if (secret.isEmpty()) throw WatchException("Enter your watch secret on the Watch tab first")
-        client.connect(secret)
-        val since: Long
-        try {
-            client.authenticate(secret)
+        val since = client.session(secret) {
+            val settings = WatchSettings(client, log)
+            settings.setTime()
+            try {
+                setMeta("alarms", Alarm.listToJson(settings.readAlarms()))
+            } catch (e: WatchException) {
+                log("alarms: ${e.message}")
+            }
 
             val bat = client.request(Frame(Cmd.BATTERY)).first(Obj.BATTERY_STATUS)?.buf()
             if (bat != null) {
@@ -35,7 +38,7 @@ class Sync(
                 log("Battery $pct%")
             }
 
-            since = start(maxOf(db.newest("motion"), db.newest("sleep_state")))
+            val since = start(maxOf(db.newest("motion"), db.newest("sleep_state")))
             val motion = fetch(Frame(Cmd.WAM_VASISTAS_GET, listOf(get(since), Tlv(Obj.VERSION, byteArrayOf(3)))))
             val hr = fetch(Frame(Cmd.BODY_VASISTAS_GET, listOf(get(start(db.newest("hr"))))))
             val vitals = HashMap<String, List<Rec>>()
@@ -46,11 +49,8 @@ class Sync(
                     log("$table: ${e.message}")
                 }
             }
-            client.request(Frame(Cmd.SYNC_OK))
-
             save(motion, hr, vitals)
-        } finally {
-            client.disconnect()
+            since
         }
         db.recomputeDaily(since)
         db.recomputeNights(since)

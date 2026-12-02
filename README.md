@@ -3,9 +3,9 @@
 An open-source Android app that reads your data straight from a Withings ScanWatch 2 over
 Bluetooth and shows it on your phone, without the Withings app or Withings servers.
 
-The app has no internet permission: nothing it reads ever leaves the phone. It only reads
-from the watch; it never deletes data on the watch or changes its settings, so the official
-Withings app keeps working alongside it if you still use it.
+The app has no internet permission: nothing it reads ever leaves the phone. It never
+deletes data on the watch, so the official Withings app keeps working alongside it if you
+still use it. The only things it changes on the watch are the clock and the alarms.
 
 Not affiliated with or endorsed by Withings.
 
@@ -19,6 +19,15 @@ Not affiliated with or endorsed by Withings.
   rate and SpO2.
 - Every summary compares the period with the one before it and with the same period a
   year earlier.
+
+## What it controls
+
+- Clock: every sync sets the watch to the phone's time and time zone (including the next
+  daylight-saving change); "Set time" on the Watch tab does only that.
+- Alarms: each sync reads the alarms from the watch. On the Watch tab you can add, remove,
+  turn on or off, retime and set the repeat days of alarms, then "Save to watch". Saving
+  replaces the watch's whole alarm list, so the app only lets you edit after it has read
+  the current list. An alarm with no repeat days rings once.
 
 It can also import your full history from a Withings data export (Withings account →
 Settings → Download my data → the `data_….zip` file).
@@ -77,7 +86,9 @@ keyPassword=…
   random Bluetooth address), connects over BLE, and authenticates with
   SHA1(challenge ‖ MAC ‖ secret).
 - `Wpp.kt`: the Withings framing (`01 | cmd | len | [type | len | data]*`).
-- `Sync.kt`: reads battery, activity/sleep, heart rate, SpO2, temperature, HRV and
+- `Settings.kt`: set time (cmd 1281), read alarms (326), write alarms (325) and the
+  overall alarm switch (2331); formats follow Gadgetbridge's Withings support.
+- `Sync.kt`: sets the time, reads alarms, battery, activity/sleep, heart rate, SpO2, temperature, HRV and
   respiratory-rate time series since the last sync.
 - `Db.kt`: one SQLite database; daily totals and sleep sessions are derived from the
   minute data.

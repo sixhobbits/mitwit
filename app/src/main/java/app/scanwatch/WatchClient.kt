@@ -239,6 +239,20 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
         request(Frame(Cmd.INITIAL_CONNECT))
     }
 
+    /** Connects and authenticates, runs [block], then ends the session with SYNC_OK and disconnects. */
+    fun <T> session(secret: String, block: () -> T): T {
+        if (secret.isEmpty()) throw WatchException("Enter your watch secret on the Watch tab first")
+        connect(secret)
+        try {
+            authenticate(secret)
+            val result = block()
+            request(Frame(Cmd.SYNC_OK))
+            return result
+        } finally {
+            disconnect()
+        }
+    }
+
     companion object {
         const val SCAN_SECONDS = 60L
         val FD77: android.os.ParcelUuid = android.os.ParcelUuid.fromString("0000FD77-0000-1000-8000-00805F9B34FB")

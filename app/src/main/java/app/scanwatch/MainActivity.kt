@@ -3,6 +3,8 @@ package app.scanwatch
 import android.Manifest
 import android.app.Activity
 import android.app.DatePickerDialog
+import android.app.TimePickerDialog
+import android.text.format.DateFormat
 import android.view.View
 import android.widget.EditText
 import android.content.Intent
@@ -41,6 +43,12 @@ class MainActivity : Activity() {
     private var period = Period.of(Range.DAY, LocalDate.now())
     private var busy: String? = null
     private val logLines = ArrayList<String>()
+    private var pendingBluetooth: (() -> Unit)? = null
+
+    /** Alarms being edited; null means reload from what the last sync read off the watch. */
+    private var alarms: MutableList<Alarm>? = null
+    private var alarmsDirty = false
+    private val watchSecret get() = prefs.getString("secret", "") ?: ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -92,9 +100,10 @@ class MainActivity : Activity() {
         render()
 
         // adb hooks: `--es secret <s>` saves the watch secret, `--ez sync true` starts a sync,
-        // `--es import <path>` imports an export zip.
+        // `--ez settime true` sets the watch clock, `--es import <path>` imports an export zip.
         intent.getStringExtra("secret")?.let { prefs.edit().putString("secret", it).commit() }
         if (intent.getBooleanExtra("sync", false)) startSync()
+        if (intent.getBooleanExtra("settime", false)) setWatchTime()
         intent.getStringExtra("import")?.let { path -> importFrom { File(path).inputStream() } }
     }
 
@@ -195,10 +204,15 @@ class MainActivity : Activity() {
                 add(if (last != null) "Last sync ${fmtTime(last)}" else "Never synced")
                 if (battery != null) add("Battery $battery%")
             }.joinToString(" · "), 14f, Pal.SUB).apply { setPadding(0, dp(2), 0, dp(14)) })
-            addView(button(busy ?: "Sync now", busy == null) { startSync() })
+            addView(hrow().apply {
+                addView(button(busy ?: "Sync now", busy == null) { startSync() },
+                    LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
+                addView(button("Set time", busy == null, primary = false) { setWatchTime() }, LinearLayout.LayoutParams(0, -2, 1f))
+            })
         })
+        renderAlarms()
         body.addView(card("Watch secret").apply {
-            val secret = prefs.getString("secret", "") ?: ""
+            val secret = watchSecret
             addView(label(
                 if (secret.isEmpty()) "Paste the association secret for your watch. See the README for how to get it from a Bluetooth log."
                 else "Saved (…${secret.takeLast(4)}). It's used to recognise and log in to your watch.",
@@ -241,12 +255,96 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun button(s: String, enabled: Boolean, go: () -> Unit) = label(s, 16f, if (enabled) Pal.BG else Pal.SUB, MEDIUM).apply {
-        gravity = Gravity.CENTER
-        setPadding(0, dp(14), 0, dp(14))
-        background = rounded(if (enabled) Pal.STEPS else Pal.CHIP, dpf(14))
-        if (enabled) setOnClickListener { go() }
+    // ---- Alarms ----
+
+    private fun renderAlarms() = body.addView(card("Alarms").apply {
+        if (alarms == null) alarms = prefs.getString("alarms", null)?.let { Alarm.listFromJson(it).toMutableList() }
+        val list = alarms
+        if (list == null) {
+            addView(label("Sync once to read the alarms set on your watch; saving replaces the whole list.", 14f, Pal.SUB))
+            return@apply
+        }
+        if (list.isEmpty()) addView(label("No alarms.", 14f, Pal.SUB).apply { setPadding(0, 0, 0, dp(8)) })
+        list.forEachIndexed { i, a -> addView(alarmRow(list, i, a)) }
+        addView(hrow().apply {
+            setPadding(0, dp(8), 0, 0)
+            addView(button("Add alarm", busy == null, primary = false) {
+                pickTime(7, 0) { h, m -> list.add(Alarm(h, m, days = WEEKDAYS)); alarmsChanged() }
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
+            addView(button(if (alarmsDirty) "Save to watch" else "Saved", busy == null && alarmsDirty) { saveAlarms(list) },
+                LinearLayout.LayoutParams(0, -2, 1f))
+        })
+    })
+
+    private fun alarmRow(list: MutableList<Alarm>, i: Int, a: Alarm) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, dp(4), 0, dp(14))
+        addView(hrow().apply {
+            addView(label("%02d:%02d".format(a.hour, a.minute), 34f, if (a.enabled) Pal.TEXT else Pal.SUB, BOLD).apply {
+                setOnClickListener { pickTime(a.hour, a.minute) { h, m -> list[i] = a.copy(hour = h, minute = m); alarmsChanged() } }
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(chip(if (a.enabled) "On" else "Off", a.enabled) { list[i] = a.copy(enabled = !a.enabled); alarmsChanged() })
+            addView(chip("✕", false) { list.removeAt(i); alarmsChanged() },
+                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+        })
+        val note = listOfNotNull(
+            a.name.ifEmpty { null },
+            if (a.days == 0) "Once" else null,
+            if (a.smartWake > 0) "Smart wake ${a.smartWake} min" else null,
+        )
+        if (note.isNotEmpty()) addView(label(note.joinToString(" · "), 13f, Pal.SUB).apply { setPadding(0, 0, 0, dp(6)) })
+        addView(hrow().apply {
+            for ((d, bit) in WatchSettings.WEEK) {
+                addView(chip(d, (a.days and bit) != 0) { list[i] = a.copy(days = a.days xor bit); alarmsChanged() }.apply {
+                    gravity = Gravity.CENTER
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(4) })
+            }
+        })
     }
+
+    private fun chip(s: String, on: Boolean, go: () -> Unit) = label(s, 14f, if (on) Pal.BG else Pal.SUB, MEDIUM).apply {
+        setPadding(dp(12), dp(7), dp(12), dp(7))
+        background = rounded(if (on) Pal.STEPS else Pal.CHIP, dpf(12))
+        setOnClickListener { if (busy == null) go() }
+    }
+
+    private fun pickTime(h: Int, m: Int, done: (Int, Int) -> Unit) =
+        TimePickerDialog(this, { _, hh, mm -> done(hh, mm) }, h, m, DateFormat.is24HourFormat(this)).show()
+
+    private fun alarmsChanged() {
+        alarmsDirty = true
+        render()
+    }
+
+    private fun saveAlarms(list: List<Alarm>) = withBluetooth {
+        val wanted = list.toList()
+        background("Saving alarms…") {
+            val client = WatchClient(this, ::log)
+            val onWatch = client.session(watchSecret) {
+                val s = WatchSettings(client, ::log)
+                s.setTime()
+                s.writeAlarms(wanted)
+                s.readAlarms()
+            }
+            prefs.edit().putString("alarms", Alarm.listToJson(onWatch)).apply()
+            main.post { alarms = null; alarmsDirty = false }
+        }
+    }
+
+    private fun setWatchTime() = withBluetooth {
+        background("Setting time…") {
+            val client = WatchClient(this, ::log)
+            client.session(watchSecret) { WatchSettings(client, ::log).setTime() }
+        }
+    }
+
+    private fun button(s: String, enabled: Boolean, primary: Boolean = true, go: () -> Unit) =
+        label(s, 16f, if (enabled && primary) Pal.BG else if (enabled) Pal.TEXT else Pal.SUB, MEDIUM).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, dp(14))
+            background = rounded(if (enabled && primary) Pal.STEPS else Pal.CHIP, dpf(14))
+            if (enabled) setOnClickListener { go() }
+        }
 
     private fun fmtTime(t: Long) = Instant.ofEpochSecond(t).atZone(db.zone).format(DateTimeFormatter.ofPattern("EEE d MMM HH:mm"))
     private fun fmtDate(t: Long) = Instant.ofEpochSecond(t).atZone(db.zone).format(DateTimeFormatter.ofPattern("d MMM yyyy"))
@@ -271,15 +369,21 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun startSync() {
+    private fun withBluetooth(action: () -> Unit) {
         val perms = arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
         if (perms.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
+            pendingBluetooth = action
             requestPermissions(perms, 1)
             return
         }
+        action()
+    }
+
+    private fun startSync() = withBluetooth {
         background("Syncing…") {
-            Sync(WatchClient(this, ::log), db, { k, v -> prefs.edit().putString(k, v).apply() }, ::log)
-                .run(prefs.getString("secret", "") ?: "")
+            Sync(WatchClient(this, ::log), db, { k, v -> prefs.edit().putString(k, v).apply() }, ::log).run(watchSecret)
+            // Show the alarms just read from the watch, unless there are unsaved edits.
+            main.post { if (!alarmsDirty) alarms = null }
         }
     }
 
@@ -288,7 +392,9 @@ class MainActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
-        if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) startSync()
+        val action = pendingBluetooth
+        pendingBluetooth = null
+        if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) action?.invoke()
     }
 
     @Deprecated("Activity result API needs AndroidX; the platform callback is enough here.")
@@ -302,5 +408,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val PICK_ZIP = 2
+        /** Monday to Friday in the watch's day bits. */
+        const val WEEKDAYS = 0x3E
     }
 }

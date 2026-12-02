@@ -18,7 +18,11 @@ object Cmd {
     const val SYNC_OK = 277
     const val CHALLENGE = 296
     const val SYNC_REQUEST = 321
+    const val SET_ALARMS = 325
+    const val GET_ALARMS = 326
+    const val SET_TIME = 1281
     const val BATTERY = 1284
+    const val SET_ALARM_ENABLED = 2331
     const val WAM_VASISTAS_GET = 1286
     const val BODY_VASISTAS_GET = 2344
     const val VASISTAS_GET = 2424
@@ -31,7 +35,11 @@ object Obj {
     const val PROBE_CHALLENGE = 290
     const val PROBE_CHALLENGE_RESPONSE = 291
     const val APP_PROBE = 298
+    const val TIME = 1281
     const val BATTERY_STATUS = 1284
+    const val ALARM = 1298
+    const val ALARM_NAME = 1300
+    const val ALARM_STATUS = 2329
     const val WAM_VASISTAS_GET = 1286
     const val VASISTAS_TYPE = 1301
     const val VASISTAS_HEAD = 1537
