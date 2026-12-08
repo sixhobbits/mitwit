@@ -32,8 +32,15 @@ average pace, km splits, pace and elevation charts, and heart rate from the watc
 watch after the run). Runs can be exported as GPX files.
 
 Maps are drawn on the phone from a Mapsforge `.map` file. On the Watch tab, search for
-your country or region and download it once (South Africa and Lesotho is 560 MB), or
-pick a `.map` file you already have. Without one, the route is drawn on its own.
+your country or region and download either the 100 × 100 km square around you or the
+whole map (South Africa and Lesotho is 560 MB), or pick a `.map` file you already have.
+Without one, the route is drawn on its own.
+
+The square around you is cut out of the country map on the fly (`MapCrop.kt`): a map file
+is an index of self-contained blocks laid out row by row, so the app downloads the header,
+the index, and one byte range per row of blocks inside the square, and writes them as a
+smaller map file. `MapCropTest` checks a crop against Mapsforge's own reader (run it with
+`-Pmitwit.testMap=/path/to/berlin.map`).
 
 The searchable list is `app/src/main/assets/maps.tsv`, made from the
 download.mapsforge.org listings by `tools/map_index.py`. Downloads come from the Hochschule

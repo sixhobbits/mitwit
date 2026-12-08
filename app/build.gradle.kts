@@ -42,6 +42,11 @@ android {
         }
     }
 
+    // MapCropTest needs a real map: ./gradlew testDebugUnitTest -Pmitwit.testMap=/path/to/berlin.map
+    testOptions.unitTests.all { t ->
+        (project.findProperty("mitwit.testMap") as String?)?.let { t.systemProperty("mitwit.testMap", it) }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

@@ -128,6 +128,22 @@ class MainActivity : Activity() {
         if (intent.getBooleanExtra("sync", false)) startSync()
         if (intent.getBooleanExtra("settime", false)) setWatchTime()
         intent.getStringExtra("import")?.let { path -> importFrom { File(path).inputStream() } }
+        if (intent.getBooleanExtra("dumpruns", false)) dumpRuns()
+    }
+
+    /**
+     * adb hook `--ez dumpruns true`: writes every run's raw fixes as CSV to
+     * Android/data/app.scanwatch/files/runs/ so `adb pull` can fetch them for debugging.
+     */
+    private fun dumpRuns() {
+        val dir = File(getExternalFilesDir(null), "runs").apply { mkdirs() }
+        for (r in db.runs()) {
+            File(dir, "run-${r.id}.csv").printWriter().use { w ->
+                w.println("t_ms,lat,lon,alt,acc,alt_acc,speed")
+                for (f in db.fixes(r.id)) w.println("${f.t},${f.lat},${f.lon},${f.alt ?: ""},${f.acc},${f.altAcc ?: ""},${f.speed ?: ""}")
+            }
+        }
+        log("Runs written to $dir")
     }
 
     override fun onResume() {
@@ -151,6 +167,7 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         intent.getStringExtra("tab")?.let { t -> tab = Tab.valueOf(t.uppercase()); openRunId = null; render() }
+        if (intent.getBooleanExtra("dumpruns", false)) dumpRuns()
     }
 
     // ---- Navigation ----
@@ -323,7 +340,7 @@ class MainActivity : Activity() {
 
         val d = MapService.current
         if (d != null) {
-            addView(label("Downloading ${d.entry.name}", 16f, Pal.TEXT, MEDIUM))
+            addView(label("Downloading ${d.label}", 16f, Pal.TEXT, MEDIUM))
             val bar = android.widget.ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
             addView(bar, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
             val status = label("", 14f, Pal.SUB).apply { setPadding(0, dp(4), 0, dp(12)) }
@@ -384,14 +401,31 @@ class MainActivity : Activity() {
     private fun mb(bytes: Long) = if (bytes >= 1_000_000_000) "%.1f GB".format(bytes / 1e9) else "${bytes / 1_000_000} MB"
 
     private fun confirmMapDownload(m: MapEntry) {
-        val replace = if (mapFile.exists()) " It replaces the current map." else ""
+        val km = MapService.AROUND_KM.toInt()
         android.app.AlertDialog.Builder(this)
-            .setMessage("Download ${m.name} (${mb(m.bytes)})?$replace Large maps are best on Wi-Fi.")
-            .setPositiveButton("Download") { _, _ ->
-                startForegroundService(Intent(this, MapService::class.java).putExtra("path", m.path).putExtra("bytes", m.bytes))
+            .setTitle(m.name + if (mapFile.exists()) " (replaces the current map)" else "")
+            .setItems(arrayOf("Only ${km * 2} × ${km * 2} km around you", "Whole map (${mb(m.bytes)})")) { _, which ->
+                val intent = Intent(this, MapService::class.java).putExtra("path", m.path).putExtra("bytes", m.bytes)
+                if (which == 1) startForegroundService(intent)
+                else withLocation { lat, lon -> startForegroundService(intent.putExtra("lat", lat).putExtra("lon", lon)) }
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    /** The phone's latest known position, or a fresh GPS fix if it has none. */
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun withLocation(done: (Double, Double) -> Unit) = withPermissions(
+        listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+    ) {
+        val lm = getSystemService(android.location.LocationManager::class.java)
+        val last = lm.allProviders.mapNotNull { lm.getLastKnownLocation(it) }.maxByOrNull { it.time }
+        if (last != null) return@withPermissions done(last.latitude, last.longitude)
+        android.widget.Toast.makeText(this, "Finding your location…", android.widget.Toast.LENGTH_SHORT).show()
+        lm.getCurrentLocation(android.location.LocationManager.GPS_PROVIDER, null, mainExecutor) { l ->
+            if (l != null) done(l.latitude, l.longitude)
+            else android.widget.Toast.makeText(this, "Couldn't get your location", android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
     // ---- Alarms ----

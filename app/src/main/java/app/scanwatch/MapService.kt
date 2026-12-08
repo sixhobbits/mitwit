@@ -56,7 +56,8 @@ data class MapEntry(val path: String, val bytes: Long) {
  * Downloads a map into app storage as a foreground service, so it carries on with the app
  * in the background. This is the only network access in the app. The file is fetched in
  * [PARTS] byte ranges at once from a mirror of download.mapsforge.org: a single connection
- * to either server from South Africa manages about 1 MB/s.
+ * to either server from South Africa manages about 1 MB/s. With a location it fetches only
+ * the area around it (see [MapCrop]).
  */
 class MapService : Service() {
     private val main = Handler(Looper.getMainLooper())
@@ -67,7 +68,8 @@ class MapService : Service() {
         if (intent?.action == CANCEL) { current?.cancelled = true; return START_NOT_STICKY }
         val path = intent?.getStringExtra("path")
         if (current != null || path == null) return START_NOT_STICKY
-        val d = Download(MapEntry(path, intent.getLongExtra("bytes", 0)))
+        val box = if (intent.hasExtra("lat")) MapCrop.around(intent.getDoubleExtra("lat", 0.0), intent.getDoubleExtra("lon", 0.0), AROUND_KM) else null
+        val d = Download(MapEntry(path, intent.getLongExtra("bytes", 0)), box)
         current = d
         error = null
         getSystemService(NotificationManager::class.java)
@@ -86,7 +88,7 @@ class MapService : Service() {
             try {
                 download(d)
             } catch (e: Exception) {
-                if (!d.cancelled) error = "${d.entry.name}: ${e.message ?: e.javaClass.simpleName}"
+                if (!d.cancelled) error = "${d.label}: ${e.message ?: e.javaClass.simpleName}"
             }
             File(filesDir, "map/download.part").delete()
             main.post {
@@ -101,58 +103,80 @@ class MapService : Service() {
 
     private fun download(d: Download) {
         val url = URL(MIRROR + d.entry.path)
-        val total = open(url).run {
-            requestMethod = "HEAD"
-            try {
-                if (responseCode != 200) throw IOException("server returned $responseCode")
-                contentLengthLong
-            } finally { disconnect() }
-        }
         val dir = File(filesDir, "map").apply { mkdirs() }
-        if (dir.usableSpace < total + 50_000_000) throw IOException("not enough free space (needs ${total / 1_000_000} MB)")
-        d.total = total
         val part = File(dir, "download.part")
-        RandomAccessFile(part, "rw").use { it.setLength(total) }
-        val chunk = (total + PARTS - 1) / PARTS
-        val failures = java.util.concurrent.ConcurrentLinkedQueue<Exception>()
-        (0 until PARTS).map { i ->
-            thread {
-                try { fetchRange(url, part, i * chunk, minOf(total, (i + 1) * chunk) - 1, d) } catch (e: Exception) { failures.add(e) }
+        if (d.box != null) {
+            // Only the blocks inside the box: index and header first, then a range per row of blocks.
+            val crop = MapCrop { from, len ->
+                val out = java.io.ByteArrayOutputStream(len)
+                fetch(url, from, from + len - 1, d) { b, n -> out.write(b, 0, n) }
+                if (d.cancelled) throw IOException("cancelled")
+                out.toByteArray()
             }
-        }.forEach { it.join() }
+            val (size, write) = crop.plan(crop.header(), d.box)
+            checkSpace(dir, size)
+            d.total = size
+            RandomAccessFile(part, "rw").use { write(it, d.done) }
+        } else {
+            val total = open(url).run {
+                requestMethod = "HEAD"
+                try {
+                    if (responseCode != 200) throw IOException("server returned $responseCode")
+                    contentLengthLong
+                } finally { disconnect() }
+            }
+            checkSpace(dir, total)
+            d.total = total
+            RandomAccessFile(part, "rw").use { it.setLength(total) }
+            val chunk = (total + PARTS - 1) / PARTS
+            val failures = java.util.concurrent.ConcurrentLinkedQueue<Exception>()
+            (0 until PARTS).map { i ->
+                thread {
+                    try {
+                        RandomAccessFile(part, "rw").use { f ->
+                            f.seek(i * chunk)
+                            fetch(url, i * chunk, minOf(total, (i + 1) * chunk) - 1, d) { b, n -> f.write(b, 0, n); d.done.addAndGet(n.toLong()) }
+                        }
+                    } catch (e: Exception) { failures.add(e) }
+                }
+            }.forEach { it.join() }
+            failures.peek()?.let { if (!d.cancelled) throw it }
+        }
         if (d.cancelled) return
-        failures.peek()?.let { throw it }
         if (!part.renameTo(mapFile(this))) throw IOException("couldn't save the map file")
-        getSharedPreferences("meta", MODE_PRIVATE).edit().putString("mapName", d.entry.path.substringAfterLast('/')).apply()
+        getSharedPreferences("meta", MODE_PRIVATE).edit().putString("mapName", d.label).apply()
     }
 
-    /** Fetches bytes [from]..[to] into [part], reconnecting where it left off if the connection drops. */
-    private fun fetchRange(url: URL, part: File, from: Long, to: Long, d: Download) {
+    private fun checkSpace(dir: File, bytes: Long) {
+        if (dir.usableSpace < bytes + 50_000_000) throw IOException("not enough free space (needs ${bytes / 1_000_000} MB)")
+    }
+
+    /**
+     * Streams bytes [from]..[to] of [url] into [sink] in order, reconnecting where it left off
+     * if the connection drops (up to 5 failures in a row).
+     */
+    private fun fetch(url: URL, from: Long, to: Long, d: Download, sink: (ByteArray, Int) -> Unit) {
         var pos = from
         var failures = 0
-        RandomAccessFile(part, "rw").use { f ->
-            while (pos <= to && !d.cancelled) {
-                val c = open(url)
-                try {
-                    c.setRequestProperty("Range", "bytes=$pos-$to")
-                    if (c.responseCode != 206) throw IOException("server returned ${c.responseCode}")
-                    f.seek(pos)
-                    c.inputStream.use { input ->
-                        val buf = ByteArray(64 * 1024)
-                        while (!d.cancelled) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            f.write(buf, 0, n)
-                            pos += n
-                            d.done.addAndGet(n.toLong())
-                            failures = 0
-                        }
+        val buf = ByteArray(64 * 1024)
+        while (pos <= to && !d.cancelled) {
+            val c = open(url)
+            try {
+                c.setRequestProperty("Range", "bytes=$pos-$to")
+                if (c.responseCode != 206) throw IOException("server returned ${c.responseCode}")
+                c.inputStream.use { input ->
+                    while (!d.cancelled) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        sink(buf, n)
+                        pos += n
+                        failures = 0
                     }
-                } catch (e: IOException) {
-                    if (++failures >= 5 || d.cancelled) throw e
-                    Thread.sleep(2000L * failures)
-                } finally { c.disconnect() }
-            }
+                }
+            } catch (e: IOException) {
+                if (++failures >= 5 || d.cancelled) throw e
+                Thread.sleep(2000L * failures)
+            } finally { c.disconnect() }
         }
     }
 
@@ -170,7 +194,7 @@ class MapService : Service() {
             PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("Downloading map: ${d.entry.name}")
+            .setContentTitle("Downloading map: ${d.label}")
             .setContentText(d.status())
             .setProgress(1000, if (d.total > 0) (d.done.get() * 1000 / d.total).toInt() else 0, d.total == 0L)
             .setOngoing(true)
@@ -179,7 +203,9 @@ class MapService : Service() {
             .build()
     }
 
-    class Download(val entry: MapEntry) {
+    /** A whole map, or with [box] only that area of it. */
+    class Download(val entry: MapEntry, val box: DoubleArray?) {
+        val label = if (box == null) entry.name else "${entry.name}, ${AROUND_KM.toInt()} km around you"
         @Volatile var total = 0L
         val done = AtomicLong()
         @Volatile var cancelled = false
@@ -197,6 +223,8 @@ class MapService : Service() {
 
     companion object {
         const val CANCEL = "cancel"
+        /** Half the side of the square downloaded around you. */
+        const val AROUND_KM = 50.0
         private const val MIRROR = "https://ftp-stud.hs-esslingen.de/pub/Mirrors/download.mapsforge.org/maps/v5/"
         private const val PARTS = 8
         private const val CHANNEL = "map"
