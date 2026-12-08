@@ -153,6 +153,20 @@ class MainActivity : Activity() {
                 w.println("t_ms,lat,lon,alt,acc,alt_acc,speed")
                 for (f in db.fixes(r.id)) w.println("${f.t},${f.lat},${f.lon},${f.alt ?: ""},${f.acc},${f.altAcc ?: ""},${f.speed ?: ""}")
             }
+            // The watch's own minutes around the run, for comparing against GPS.
+            val from = r.start - 600; val to = (r.end ?: r.start) + 600
+            File(dir, "run-${r.id}-watch.csv").printWriter().use { w ->
+                w.println("t,steps,dist,hr")
+                val steps = db.points("motion", "steps", from, to).associate { it.t to it.v }
+                val dist = db.points("motion", "dist", from, to).associate { it.t to it.v }
+                val hr = db.points("hr", "bpm", from, to).associate { it.t to it.v }
+                for (t in (steps.keys + dist.keys + hr.keys).sorted()) w.println("$t,${steps[t] ?: ""},${dist[t] ?: ""},${hr[t] ?: ""}")
+            }
+        }
+        // Every workout the watch recorded, to compare this run with usual ones.
+        File(dir, "workouts.csv").printWriter().use { w ->
+            w.println("start,end,type,steps,dist,kcal,hr_avg")
+            for (x in db.workouts(0, Long.MAX_VALUE)) w.println("${x.start},${x.end},${x.type},${x.steps},${x.dist},${x.kcal},${x.hrAvg}")
         }
         log("Runs written to $dir")
     }
