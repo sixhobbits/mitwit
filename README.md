@@ -3,7 +3,8 @@
 An open-source Android app that reads your data straight from a Withings ScanWatch 2 over
 Bluetooth and shows it on your phone, without the Withings app or Withings servers.
 
-The app has no internet permission: nothing it reads ever leaves the phone. It never
+Nothing it reads or records ever leaves the phone. Its only network access is downloading
+an offline map you pick (see Runs). It never
 deletes data on the watch, so the official Withings app keeps working alongside it if you
 still use it. The only things it changes on the watch are the clock and the alarms.
 
@@ -30,10 +31,14 @@ After a run it shows a map of the route coloured by pace, distance, moving and e
 average pace, km splits, pace and elevation charts, and heart rate from the watch (sync the
 watch after the run). Runs can be exported as GPX files.
 
-Maps are drawn on the phone from a Mapsforge `.map` file you add once on the Watch tab
-(download one for your area from https://download.mapsforge.org/maps/v5/, e.g.
-`africa/south-africa-and-lesotho.map`, 560 MB). Without one, the route is drawn
-on its own. The app still has no internet permission.
+Maps are drawn on the phone from a Mapsforge `.map` file. On the Watch tab, search for
+your country or region and download it once (South Africa and Lesotho is 560 MB), or
+pick a `.map` file you already have. Without one, the route is drawn on its own.
+
+The searchable list is `app/src/main/assets/maps.tsv`, made from the
+download.mapsforge.org listings by `tools/map_index.py`. Downloads come from the Hochschule
+Esslingen mirror of that server over 8 connections at once, since a single connection is
+slow from South Africa. The download only sends the server the name of the map file.
 
 GPS noise is handled when stats are computed, from the raw fixes kept in the database:
 fixes worse than 20 m and impossible jumps are dropped, positions are smoothed, distance
@@ -111,6 +116,7 @@ keyPassword=…
   respiratory-rate time series since the last sync.
 - `RunService.kt`, `RunStats.kt`, `RunScreen.kt`, `RouteMap.kt`: run recording, filtering
   and stats, the Runs tab, and the offline map.
+- `MapService.kt`: map search and download.
 - `Db.kt`: one SQLite database; daily totals and sleep sessions are derived from the
   minute data.
 - `Importer.kt`: the Withings export importer.

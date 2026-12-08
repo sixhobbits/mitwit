@@ -52,11 +52,16 @@ class MainActivity : Activity() {
     private val runScreen by lazy { RunScreen(this, db, mapFile) }
     /** Map views on screen; destroyed on every re-render to free their tiles. */
     internal val maps = ArrayList<org.mapsforge.map.android.view.MapView>()
-    /** Offline Mapsforge map imported from the Watch tab. */
-    private val mapFile by lazy { File(filesDir, "map/area.map") }
+    /** Offline Mapsforge map downloaded or imported on the Watch tab. */
+    private val mapFile by lazy { MapService.mapFile(this) }
+    private val mapIndex by lazy { MapEntry.load(this) }
+    private var mapQuery = ""
+    /** Refreshes the map download progress on the Watch tab. */
+    private var mapTick: (() -> Unit)? = null
     private val ticker = object : Runnable {
         override fun run() {
             if (tab == Tab.RUNS && openRunId == null) runScreen.tick?.invoke()
+            if (tab == Tab.WATCH) mapTick?.invoke()
             main.postDelayed(this, 1000)
         }
     }
@@ -114,6 +119,7 @@ class MainActivity : Activity() {
         }
         setContentView(root)
         RunService.onChange = { if (tab == Tab.RUNS) render() }
+        MapService.onChange = { if (tab == Tab.WATCH) render() }
         render()
 
         // adb hooks: `--es secret <s>` saves the watch secret, `--ez sync true` starts a sync,
@@ -136,6 +142,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         RunService.onChange = null
+        MapService.onChange = null
         maps.forEach { it.destroyAll() }
         super.onDestroy()
     }
@@ -189,6 +196,7 @@ class MainActivity : Activity() {
         maps.forEach { it.destroyAll() }
         maps.clear()
         body.removeAllViews()
+        mapTick = null
         if (tab == Tab.WATCH) return renderWatch()
         if (tab == Tab.RUNS) {
             val run = openRunId?.let(db::run)
@@ -287,20 +295,7 @@ class MainActivity : Activity() {
                 }, PICK_ZIP)
             })
         })
-        body.addView(card("Offline map").apply {
-            val name = prefs.getString("mapName", null)
-            addView(label(
-                if (mapFile.exists() && name != null) "Using $name (${mapFile.length() / 1_000_000} MB). Run maps show streets from it, drawn on the phone."
-                else "Runs show only the route line until you add a map. Download a Mapsforge .map file for your area " +
-                    "(download.mapsforge.org/maps/v5, e.g. africa/south-africa-and-lesotho.map) and pick it here. The app itself never goes online.",
-                14f, Pal.SUB,
-            ).apply { setPadding(0, 0, 0, dp(12)) })
-            addView(button(if (mapFile.exists()) "Replace map file" else "Choose .map file", busy == null) {
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
-                }, PICK_MAP)
-            })
-        })
+        renderMapCard()
         if (logLines.isNotEmpty()) body.addView(card("Log").apply {
             addView(label(logLines.takeLast(40).joinToString("\n"), 12f, Pal.SUB).apply { typeface = Typeface.MONOSPACE })
         })
@@ -310,8 +305,93 @@ class MainActivity : Activity() {
                 val (n, range) = db.count(table)
                 addView(statRow(name, if (n == 0L) "none" else "${n.toInt().grouped()} · since ${fmtDate(range[0])}"))
             }
-            addView(label("No internet permission: nothing leaves this phone.", 13f, Pal.SUB).apply { setPadding(0, dp(10), 0, 0) })
+            addView(label("Nothing leaves this phone. The app only goes online to download a map you pick.", 13f, Pal.SUB)
+                .apply { setPadding(0, dp(10), 0, 0) })
         })
+    }
+
+    // ---- Offline map ----
+
+    private fun renderMapCard() = body.addView(card("Offline map").apply {
+        val name = prefs.getString("mapName", null)
+        addView(label(
+            if (mapFile.exists() && name != null) "Using $name (${mapFile.length() / 1_000_000} MB). Run maps show streets from it, drawn on the phone."
+            else "Runs show only the route line until you add a map. Search for your country or region and download it once.",
+            14f, Pal.SUB,
+        ).apply { setPadding(0, 0, 0, dp(12)) })
+        MapService.error?.let { addView(label("Download failed: $it", 14f, Pal.SUB).apply { setPadding(0, 0, 0, dp(12)) }) }
+
+        val d = MapService.current
+        if (d != null) {
+            addView(label("Downloading ${d.entry.name}", 16f, Pal.TEXT, MEDIUM))
+            val bar = android.widget.ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
+            addView(bar, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            val status = label("", 14f, Pal.SUB).apply { setPadding(0, dp(4), 0, dp(12)) }
+            addView(status)
+            mapTick = {
+                bar.isIndeterminate = d.total == 0L
+                if (d.total > 0) bar.progress = (d.done.get() * 1000 / d.total).toInt()
+                status.text = d.status()
+            }
+            mapTick?.invoke()
+            addView(button("Cancel download", true, primary = false) {
+                startService(Intent(this@MainActivity, MapService::class.java).setAction(MapService.CANCEL))
+            })
+            return@apply
+        }
+
+        val results = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+        fun show(q: String) {
+            results.removeAllViews()
+            for (m in MapEntry.search(mapIndex, q).take(25)) results.addView(hrow().apply {
+                setPadding(0, dp(10), 0, dp(10))
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(label(m.name, 16f, Pal.TEXT, MEDIUM))
+                    if (m.region.isNotEmpty()) addView(label(m.region, 13f, Pal.SUB))
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(label(mb(m.bytes), 14f, Pal.SUB))
+                setOnClickListener { confirmMapDownload(m) }
+            })
+        }
+        val search = EditText(this@MainActivity).apply {
+            hint = "Search maps, e.g. South Africa"
+            setTextColor(Pal.TEXT)
+            setHintTextColor(Pal.SUB)
+            isSingleLine = true
+            background = rounded(Pal.CHIP, dpf(12))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setText(mapQuery)
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    mapQuery = s.toString()
+                    show(mapQuery)
+                }
+            })
+        }
+        addView(search, LinearLayout.LayoutParams(-1, -2))
+        addView(results)
+        show(mapQuery)
+        addView(button(if (mapFile.exists()) "Or replace with a .map file" else "Or choose a .map file", busy == null, primary = false) {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+            }, PICK_MAP)
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+    })
+
+    private fun mb(bytes: Long) = if (bytes >= 1_000_000_000) "%.1f GB".format(bytes / 1e9) else "${bytes / 1_000_000} MB"
+
+    private fun confirmMapDownload(m: MapEntry) {
+        val replace = if (mapFile.exists()) " It replaces the current map." else ""
+        android.app.AlertDialog.Builder(this)
+            .setMessage("Download ${m.name} (${mb(m.bytes)})?$replace Large maps are best on Wi-Fi.")
+            .setPositiveButton("Download") { _, _ ->
+                startForegroundService(Intent(this, MapService::class.java).putExtra("path", m.path).putExtra("bytes", m.bytes))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // ---- Alarms ----

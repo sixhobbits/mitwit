@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- No INTERNET permission: the app cannot reach any server. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Only used by MapService to download an offline map the user picks. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission
         android:name="android.permission.BLUETOOTH_SCAN"
@@ -32,5 +34,9 @@
             android:name=".RunService"
             android:exported="false"
             android:foregroundServiceType="location" />
+        <service
+            android:name=".MapService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>
