@@ -292,7 +292,7 @@ class MainActivity : Activity() {
             addView(label(
                 if (mapFile.exists() && name != null) "Using $name (${mapFile.length() / 1_000_000} MB). Run maps show streets from it, drawn on the phone."
                 else "Runs show only the route line until you add a map. Download a Mapsforge .map file for your area " +
-                    "(download.mapsforge.org, e.g. africa/south-africa.map) and pick it here. The app itself never goes online.",
+                    "(download.mapsforge.org/maps/v5, e.g. africa/south-africa-and-lesotho.map) and pick it here. The app itself never goes online.",
                 14f, Pal.SUB,
             ).apply { setPadding(0, 0, 0, dp(12)) })
             addView(button(if (mapFile.exists()) "Replace map file" else "Choose .map file", busy == null) {

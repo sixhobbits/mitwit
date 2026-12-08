@@ -31,7 +31,8 @@ average pace, km splits, pace and elevation charts, and heart rate from the watc
 watch after the run). Runs can be exported as GPX files.
 
 Maps are drawn on the phone from a Mapsforge `.map` file you add once on the Watch tab
-(download one for your area from download.mapsforge.org). Without one, the route is drawn
+(download one for your area from https://download.mapsforge.org/maps/v5/, e.g.
+`africa/south-africa-and-lesotho.map`, 560 MB). Without one, the route is drawn
 on its own. The app still has no internet permission.
 
 GPS noise is handled when stats are computed, from the raw fixes kept in the database:
