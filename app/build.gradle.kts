@@ -46,6 +46,7 @@ android {
     testOptions.unitTests.all { t ->
         (project.findProperty("mitwit.testMap") as String?)?.let { t.systemProperty("mitwit.testMap", it) }
         (project.findProperty("mitwit.testRun") as String?)?.let { t.systemProperty("mitwit.testRun", it) }
+        (project.findProperty("mitwit.svg") as String?)?.let { t.systemProperty("mitwit.svg", it) }
     }
 
     compileOptions {
