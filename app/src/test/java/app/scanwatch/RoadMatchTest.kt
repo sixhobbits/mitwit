@@ -81,10 +81,13 @@ class RoadMatchTest {
         var score = cands.map { emission(it, sigma) }.toDoubleArray()
         val back = ArrayList<IntArray>()
         val layers = arrayListOf(cands)
+        var prev = samples[0]
+        var skipped = 0
         for (i in 1 until samples.size) {
             val next = candidates(samples[i])
-            if (next.isEmpty()) continue
-            val gc = dist(xy(samples[i - 1].lat, samples[i - 1].lon), xy(samples[i].lat, samples[i].lon))
+            if (next.isEmpty()) { skipped++; continue }
+            val gc = dist(xy(prev.lat, prev.lon), xy(samples[i].lat, samples[i].lon))
+            prev = samples[i]
             val ns = DoubleArray(next.size) { Double.NEGATIVE_INFINITY }
             val bp = IntArray(next.size)
             for ((pi, p) in cands.withIndex()) {
@@ -107,16 +110,39 @@ class RoadMatchTest {
         var road = 0.0
         for (i in 1 until path.size) road += route(path[i - 1], path[i], shortest(path[i - 1]))
         val stats = RunStats(fixes)
-        println("ROAD samples=${samples.size} matched=${path.size} road=%.0f m  app=%.0f m  raw=%.0f m".format(
+        println("ROAD samples=${samples.size} matched=${path.size} skipped=$skipped road=%.0f m  app=%.0f m  raw=%.0f m".format(
             road, stats.distance, fixes.zipWithNext().sumOf { (a, b) -> RunStats.haversine(a.lat, a.lon, b.lat, b.lon) }))
         System.getProperty("mitwit.svg")?.let { svg(File(it), fixes, path) }
         println("ROAD pace over elapsed %s, over app moving time %s".format(pace(stats.elapsedSecs / road * 1000), pace(stats.movingSecs / road * 1000)))
     }
 
-    /** Roads grey, raw GPS red, matched positions blue (north up, metres). */
+    private fun point(c: Cand): DoubleArray {
+        val a = nodes[c.edge.a]; val b = nodes[c.edge.b]
+        return doubleArrayOf(a[0] + c.t * (b[0] - a[0]), a[1] + c.t * (b[1] - a[1]))
+    }
+
+    /** The road geometry from [p] to [n]: along [p]'s edge to a node, the shortest road path, then along [n]'s edge. */
+    private fun geometry(p: Cand, n: Cand): List<DoubleArray> {
+        if (p.edge === n.edge) return listOf(point(p), point(n))
+        var best = Double.MAX_VALUE
+        var bestPath: List<Int> = emptyList()
+        for ((s, off) in listOf(p.edge.a to p.t * p.edge.len, p.edge.b to (1 - p.t) * p.edge.len)) {
+            val (d, prev) = dijkstraPrev(s, 1500.0)
+            for ((e, end) in listOf(n.edge.a to n.t * n.edge.len, n.edge.b to (1 - n.t) * n.edge.len)) {
+                val total = off + (d[e] ?: continue) + end
+                if (total < best) {
+                    best = total
+                    bestPath = generateSequence(e) { prev[it] }.toList().reversed()
+                }
+            }
+        }
+        return listOf(point(p)) + bestPath.map { nodes[it] } + listOf(point(n))
+    }
+
+    /** Roads grey, raw GPS red, matched route along the roads blue (north up, metres). */
     private fun svg(out: File, fixes: List<Fix>, path: List<Cand>) {
         val raw = fixes.map { xy(it.lat, it.lon) }
-        val snapped = path.map { c -> val a = nodes[c.edge.a]; val b = nodes[c.edge.b]; doubleArrayOf(a[0] + c.t * (b[0] - a[0]), a[1] + c.t * (b[1] - a[1])) }
+        val snapped = path.zipWithNext().flatMap { (p, n) -> geometry(p, n) }
         val minX = raw.minOf { it[0] } - 60; val maxX = raw.maxOf { it[0] } + 60
         val minY = raw.minOf { it[1] } - 60; val maxY = raw.maxOf { it[1] } + 60
         val sb = StringBuilder("<svg xmlns='http://www.w3.org/2000/svg' viewBox='$minX ${-maxY} ${maxX - minX} ${maxY - minY}' width='1400' style='background:#fff'>")
@@ -162,21 +188,26 @@ class RoadMatchTest {
         return best
     }
 
-    private fun dijkstra(src: Int, limit: Double): Map<Int, Double> {
+    private fun dijkstra(src: Int, limit: Double) = dijkstraPrev(src, limit).first
+
+    /** Road distances from [src] (up to [limit] m) and each node's predecessor on its shortest path. */
+    private fun dijkstraPrev(src: Int, limit: Double): Pair<Map<Int, Double>, Map<Int, Int>> {
         val d = HashMap<Int, Double>()
-        val q = PriorityQueue<Pair<Double, Int>>(compareBy { it.first })
-        q.add(0.0 to src)
+        val prev = HashMap<Int, Int>()
+        val q = PriorityQueue<Triple<Double, Int, Int>>(compareBy { it.first })
+        q.add(Triple(0.0, src, -1))
         while (q.isNotEmpty()) {
-            val (du, u) = q.poll()
+            val (du, u, from) = q.poll()
             if (d.containsKey(u)) continue
             d[u] = du
+            if (from >= 0) prev[u] = from
             for (e in adj[u]) {
                 val v = if (e.a == u) e.b else e.a
                 val nd = du + e.len
-                if (nd <= limit && !d.containsKey(v)) q.add(nd to v)
+                if (nd <= limit && !d.containsKey(v)) q.add(Triple(nd, v, u))
             }
         }
-        return d
+        return d to prev
     }
 
     private fun dist(a: DoubleArray, b: DoubleArray) = Math.hypot(a[0] - b[0], a[1] - b[1])
