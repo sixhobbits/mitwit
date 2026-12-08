@@ -33,7 +33,7 @@ data class Band(val day: LocalDate, val avg: Double, val min: Double, val max: D
  * second. `daily` holds per-day totals (Withings' own aggregates for imported days,
  * recomputed from minute data for synced days) and `night` one row per sleep session.
  */
-class Db(context: Context) : SQLiteOpenHelper(context, "scanwatch.db", null, 1) {
+class Db(context: Context) : SQLiteOpenHelper(context, "scanwatch.db", null, 2) {
 
     val zone: ZoneId get() = ZoneId.systemDefault()
 
@@ -53,9 +53,65 @@ class Db(context: Context) : SQLiteOpenHelper(context, "scanwatch.db", null, 1) 
             "CREATE INDEX night_end ON night(`end`)",
             "CREATE TABLE workout(start INTEGER PRIMARY KEY, `end` INTEGER, type TEXT, steps INTEGER, dist REAL, kcal REAL, hr_avg INTEGER)",
         ).forEach(db::execSQL)
+        createRunTables(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) createRunTables(db)
+    }
+
+    /**
+     * GPS runs recorded on the phone. `run_point` keeps every raw fix (t in milliseconds);
+     * filtering happens when stats are computed, so it can be tuned without losing data.
+     * `end` is NULL while recording.
+     */
+    private fun createRunTables(db: SQLiteDatabase) = listOf(
+        "CREATE TABLE run(id INTEGER PRIMARY KEY AUTOINCREMENT, start INTEGER, `end` INTEGER, dist REAL, moving INTEGER)",
+        "CREATE TABLE run_point(run INTEGER, t INTEGER, lat REAL, lon REAL, alt REAL, acc REAL, alt_acc REAL, speed REAL," +
+            " PRIMARY KEY(run, t))",
+    ).forEach(db::execSQL)
+
+    // ---- Runs ----
+
+    fun startRun(start: Long): Long = writableDatabase.insert("run", null, android.content.ContentValues().apply { put("start", start) })
+
+    fun addFix(run: Long, f: Fix) = writableDatabase.execSQL(
+        "INSERT OR REPLACE INTO run_point VALUES(?,?,?,?,?,?,?,?)",
+        arrayOf(run, f.t, f.lat, f.lon, f.alt, f.acc, f.altAcc, f.speed),
+    )
+
+    fun fixes(run: Long): List<Fix> {
+        val out = ArrayList<Fix>()
+        readableDatabase.rawQuery(
+            "SELECT t, lat, lon, alt, acc, alt_acc, speed FROM run_point WHERE run = ? ORDER BY t", arrayOf(run.toString()),
+        ).use {
+            while (it.moveToNext()) out.add(Fix(
+                it.getLong(0), it.getDouble(1), it.getDouble(2),
+                if (it.isNull(3)) null else it.getDouble(3), it.getFloat(4),
+                if (it.isNull(5)) null else it.getFloat(5), if (it.isNull(6)) null else it.getFloat(6),
+            ))
+        }
+        return out
+    }
+
+    /** Stores the end time (seconds) and the summary shown in the run list. */
+    fun finishRun(run: Long, end: Long, dist: Double, moving: Long) =
+        writableDatabase.execSQL("UPDATE run SET `end` = ?, dist = ?, moving = ? WHERE id = ?", arrayOf(end, dist, moving, run))
+
+    fun runs(): List<RunRow> {
+        val out = ArrayList<RunRow>()
+        readableDatabase.rawQuery("SELECT id, start, `end`, dist, moving FROM run ORDER BY start DESC", null).use {
+            while (it.moveToNext()) out.add(RunRow(it.getLong(0), it.getLong(1), if (it.isNull(2)) null else it.getLong(2), it.getDouble(3), it.getLong(4)))
+        }
+        return out
+    }
+
+    fun run(id: Long): RunRow? = runs().firstOrNull { it.id == id }
+
+    fun deleteRun(id: Long) = tx { db ->
+        db.execSQL("DELETE FROM run_point WHERE run = ?", arrayOf(id))
+        db.execSQL("DELETE FROM run WHERE id = ?", arrayOf(id))
+    }
 
     fun <T> tx(block: (SQLiteDatabase) -> T): T {
         val db = writableDatabase

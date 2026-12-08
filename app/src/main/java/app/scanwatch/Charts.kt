@@ -151,6 +151,9 @@ class LineChart(
     private val tip: (Point) -> String,
     private val bands: List<Triple<Long, Double, Double>> = emptyList(),
     private val gap: Long = 3600,
+    private val yFmt: ((Double) -> String)? = null,
+    /** Draw low values at the top (for pace, where lower is faster). */
+    private val invert: Boolean = false,
 ) : View(ctx) {
     private var selected: Point? = null
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -175,12 +178,15 @@ class LineChart(
         val yMin = floor(lo / step) * step
         val yMax = ceil(hi / step) * step + if (ceil(hi / step) * step == hi) step else 0.0
         val chartBottom = height - bottomPad
-        fun y(v: Double) = (chartBottom - (v - yMin) / (yMax - yMin) * (chartBottom - top)).toFloat()
+        fun y(v: Double): Float {
+            val f = (v - yMin) / (yMax - yMin)
+            return (chartBottom - (if (invert) 1 - f else f) * (chartBottom - top)).toFloat()
+        }
 
         var g = yMin
         while (g <= yMax + 1e-9) {
             c.drawLine(0f, y(g), width - rightPad + context.dpf(4), y(g), grid)
-            val s = if (step < 1) "%.1f".format(g) else "%,d".format(g.toLong())
+            val s = yFmt?.invoke(g) ?: if (step < 1) "%.1f".format(g) else "%,d".format(g.toLong())
             c.drawText(s, width - rightPad + context.dpf(8), y(g) + text.textSize / 3, text)
             g += step
         }

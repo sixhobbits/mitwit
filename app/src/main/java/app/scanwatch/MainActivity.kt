@@ -28,7 +28,7 @@ import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 
 class MainActivity : Activity() {
-    enum class Tab(val label: String) { ACTIVITY("Activity"), SLEEP("Sleep"), VITALS("Vitals"), WATCH("Watch") }
+    enum class Tab(val label: String) { ACTIVITY("Activity"), SLEEP("Sleep"), VITALS("Vitals"), RUNS("Runs"), WATCH("Watch") }
 
     private lateinit var db: Db
     private lateinit var body: LinearLayout
@@ -43,7 +43,23 @@ class MainActivity : Activity() {
     private var period = Period.of(Range.DAY, LocalDate.now())
     private var busy: String? = null
     private val logLines = ArrayList<String>()
-    private var pendingBluetooth: (() -> Unit)? = null
+    private var pendingPermission: (() -> Unit)? = null
+    private var pendingRequired: List<String> = emptyList()
+
+    /** Run being viewed on the Runs tab; null shows the list. */
+    private var openRunId: Long? = null
+    private var pendingExport: Long? = null
+    private val runScreen by lazy { RunScreen(this, db, mapFile) }
+    /** Map views on screen; destroyed on every re-render to free their tiles. */
+    internal val maps = ArrayList<org.mapsforge.map.android.view.MapView>()
+    /** Offline Mapsforge map imported from the Watch tab. */
+    private val mapFile by lazy { File(filesDir, "map/area.map") }
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (tab == Tab.RUNS && openRunId == null) runScreen.tick?.invoke()
+            main.postDelayed(this, 1000)
+        }
+    }
 
     /** Alarms being edited; null means reload from what the last sync read off the watch. */
     private var alarms: MutableList<Alarm>? = null
@@ -97,6 +113,7 @@ class MainActivity : Activity() {
             insets
         }
         setContentView(root)
+        RunService.onChange = { if (tab == Tab.RUNS) render() }
         render()
 
         // adb hooks: `--es secret <s>` saves the watch secret, `--ez sync true` starts a sync,
@@ -105,6 +122,28 @@ class MainActivity : Activity() {
         if (intent.getBooleanExtra("sync", false)) startSync()
         if (intent.getBooleanExtra("settime", false)) setWatchTime()
         intent.getStringExtra("import")?.let { path -> importFrom { File(path).inputStream() } }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        main.post(ticker)
+    }
+
+    override fun onPause() {
+        main.removeCallbacks(ticker)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        RunService.onChange = null
+        maps.forEach { it.destroyAll() }
+        super.onDestroy()
+    }
+
+    /** The recording notification brings the app back on the Runs tab. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intent.getStringExtra("tab")?.let { t -> tab = Tab.valueOf(t.uppercase()); openRunId = null; render() }
     }
 
     // ---- Navigation ----
@@ -119,7 +158,7 @@ class MainActivity : Activity() {
 
     private fun gestures() = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-            if (e1 == null || tab == Tab.WATCH) return false
+            if (e1 == null || tab == Tab.WATCH || tab == Tab.RUNS) return false
             val dx = e2.x - e1.x
             if (abs(dx) < dp(80) || abs(dx) < abs(e2.y - e1.y) * 2 || abs(vx) < 600) return false
             if (dx < 0 && period.hasNext) open(period.shift(1)) else if (dx > 0) open(period.shift(-1))
@@ -144,11 +183,17 @@ class MainActivity : Activity() {
 
     private fun render() {
         renderNav()
-        todayPill.visibility = if (tab != Tab.WATCH && !period.containsToday) View.VISIBLE else View.GONE
+        todayPill.visibility = if (tab != Tab.WATCH && tab != Tab.RUNS && !period.containsToday) View.VISIBLE else View.GONE
         syncPill.text = busy ?: "Sync"
         syncPill.alpha = if (busy != null) 0.6f else 1f
+        maps.forEach { it.destroyAll() }
+        maps.clear()
         body.removeAllViews()
         if (tab == Tab.WATCH) return renderWatch()
+        if (tab == Tab.RUNS) {
+            val run = openRunId?.let(db::run)
+            return if (run != null) runScreen.detail(run, body) else runScreen.list(body)
+        }
 
         // Switching range keeps the most recent day of the period being viewed, so Year → Day
         // lands on today (or the last day of a past year), not on 1 January.
@@ -169,7 +214,7 @@ class MainActivity : Activity() {
             Tab.ACTIVITY -> ActivityScreen(this, db).build(period, body)
             Tab.SLEEP -> SleepScreen(this, db).build(period, body)
             Tab.VITALS -> VitalsScreen(this, db).build(period, body)
-            Tab.WATCH -> {}
+            Tab.RUNS, Tab.WATCH -> {}
         }
     }
 
@@ -240,6 +285,20 @@ class MainActivity : Activity() {
                 startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE); type = "application/zip"
                 }, PICK_ZIP)
+            })
+        })
+        body.addView(card("Offline map").apply {
+            val name = prefs.getString("mapName", null)
+            addView(label(
+                if (mapFile.exists() && name != null) "Using $name (${mapFile.length() / 1_000_000} MB). Run maps show streets from it, drawn on the phone."
+                else "Runs show only the route line until you add a map. Download a Mapsforge .map file for your area " +
+                    "(download.mapsforge.org, e.g. africa/south-africa.map) and pick it here. The app itself never goes online.",
+                14f, Pal.SUB,
+            ).apply { setPadding(0, 0, 0, dp(12)) })
+            addView(button(if (mapFile.exists()) "Replace map file" else "Choose .map file", busy == null) {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+                }, PICK_MAP)
             })
         })
         if (logLines.isNotEmpty()) body.addView(card("Log").apply {
@@ -338,7 +397,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun button(s: String, enabled: Boolean, primary: Boolean = true, go: () -> Unit) =
+    internal fun button(s: String, enabled: Boolean, primary: Boolean = true, go: () -> Unit) =
         label(s, 16f, if (enabled && primary) Pal.BG else if (enabled) Pal.TEXT else Pal.SUB, MEDIUM).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(14), 0, dp(14))
@@ -369,14 +428,68 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun withBluetooth(action: () -> Unit) {
-        val perms = arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
-        if (perms.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
-            pendingBluetooth = action
-            requestPermissions(perms, 1)
+    /** Runs [action] once [required] are granted, asking for them (plus [optional]) first if needed. */
+    private fun withPermissions(required: List<String>, optional: List<String> = emptyList(), action: () -> Unit) {
+        if (required.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) return action()
+        pendingPermission = action
+        pendingRequired = required
+        requestPermissions((required + optional).toTypedArray(), 1)
+    }
+
+    private fun withBluetooth(action: () -> Unit) =
+        withPermissions(listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN), action = action)
+
+    // ---- Runs ----
+
+    internal fun openRun(id: Long?) {
+        openRunId = id
+        render()
+        scroll.scrollTo(0, 0)
+    }
+
+    internal fun startRun() = withPermissions(
+        listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+        listOf(Manifest.permission.POST_NOTIFICATIONS),
+    ) { startForegroundService(Intent(this, RunService::class.java)) }
+
+    internal fun stopRun() {
+        startService(Intent(this, RunService::class.java).setAction(RunService.STOP))
+    }
+
+    internal fun exportGpx(id: Long) {
+        val r = db.run(id) ?: return
+        pendingExport = id
+        val day = Instant.ofEpochSecond(r.start).atZone(db.zone).format(DateTimeFormatter.ofPattern("yyyy-MM-dd-HHmm"))
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE); type = "application/gpx+xml"
+            putExtra(Intent.EXTRA_TITLE, "run-$day.gpx")
+        }, EXPORT_GPX)
+    }
+
+    internal fun confirmDeleteRun(id: Long) {
+        android.app.AlertDialog.Builder(this)
+            .setMessage("Delete this run? Its GPS track is only stored on this phone.")
+            .setPositiveButton("Delete") { _, _ -> db.deleteRun(id); openRun(null) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Copies the picked Mapsforge file into app storage (replacing any previous one). */
+    private fun importMap(uri: android.net.Uri) {
+        val name = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "map"
+        if (!name.endsWith(".map")) {
+            android.widget.Toast.makeText(this, "$name is not a Mapsforge .map file", android.widget.Toast.LENGTH_LONG).show()
             return
         }
-        action()
+        background("Copying map…") {
+            mapFile.parentFile!!.mkdirs()
+            val tmp = File(mapFile.parentFile, "incoming.tmp")
+            contentResolver.openInputStream(uri)!!.use { input -> tmp.outputStream().use { input.copyTo(it, 1 shl 20) } }
+            if (!tmp.renameTo(mapFile)) throw java.io.IOException("Couldn't save the map file")
+            prefs.edit().putString("mapName", name).apply()
+            log("Map saved: $name")
+        }
     }
 
     private fun startSync() = withBluetooth {
@@ -392,9 +505,9 @@ class MainActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
-        val action = pendingBluetooth
-        pendingBluetooth = null
-        if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) action?.invoke()
+        val action = pendingPermission
+        pendingPermission = null
+        if (pendingRequired.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) action?.invoke()
     }
 
     @Deprecated("Activity result API needs AndroidX; the platform callback is enough here.")
@@ -404,10 +517,24 @@ class MainActivity : Activity() {
             tab = Tab.WATCH
             importFrom { contentResolver.openInputStream(uri)!! }
         }
+        if (requestCode == PICK_MAP && resultCode == RESULT_OK && uri != null) {
+            tab = Tab.WATCH
+            importMap(uri)
+        }
+        val run = pendingExport?.let(db::run)
+        if (requestCode == EXPORT_GPX && resultCode == RESULT_OK && uri != null && run != null) {
+            val end = run.end ?: (System.currentTimeMillis() / 1000)
+            contentResolver.openOutputStream(uri)!!.use {
+                it.write(RunScreen.gpx(run, db.fixes(run.id), db.points("hr", "bpm", run.start, end + 60)).toByteArray())
+            }
+            android.widget.Toast.makeText(this, "GPX saved", android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 
     companion object {
         const val PICK_ZIP = 2
+        const val PICK_MAP = 3
+        const val EXPORT_GPX = 4
         /** Monday to Friday in the watch's day bits. */
         const val WEEKDAYS = 0x3E
     }

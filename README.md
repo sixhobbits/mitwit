@@ -20,6 +20,24 @@ Not affiliated with or endorsed by Withings.
 - Every summary compares the period with the one before it and with the same period a
   year earlier.
 
+## Runs
+
+The Runs tab records runs with the phone's own GPS (Android's GPS provider, not Google's
+location service), once a second, while a notification shows it's recording. The route is
+stored only in the app; nothing is shared with Withings, Strava or anyone else.
+
+After a run it shows a map of the route coloured by pace, distance, moving and elapsed time,
+average pace, km splits, pace and elevation charts, and heart rate from the watch (sync the
+watch after the run). Runs can be exported as GPX files.
+
+Maps are drawn on the phone from a Mapsforge `.map` file you add once on the Watch tab
+(download one for your area from download.mapsforge.org). Without one, the route is drawn
+on its own. The app still has no internet permission.
+
+GPS noise is handled when stats are computed, from the raw fixes kept in the database:
+fixes worse than 20 m and impossible jumps are dropped, positions are smoothed, distance
+only accrues after moving 4 m, and slower than 0.8 m/s counts as paused.
+
 ## What it controls
 
 - Clock: every sync sets the watch to the phone's time and time zone (including the next
@@ -90,6 +108,8 @@ keyPassword=…
   overall alarm switch (2331); formats follow Gadgetbridge's Withings support.
 - `Sync.kt`: sets the time, reads alarms, battery, activity/sleep, heart rate, SpO2, temperature, HRV and
   respiratory-rate time series since the last sync.
+- `RunService.kt`, `RunStats.kt`, `RunScreen.kt`, `RouteMap.kt`: run recording, filtering
+  and stats, the Runs tab, and the offline map.
 - `Db.kt`: one SQLite database; daily totals and sleep sessions are derived from the
   minute data.
 - `Importer.kt`: the Withings export importer.

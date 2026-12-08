@@ -22,8 +22,8 @@ android {
         applicationId = "app.scanwatch"
         minSdk = 33
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.4"
+        versionCode = 5
+        versionName = "0.5"
     }
 
     signingConfigs {
@@ -46,4 +46,11 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    // Offline vector maps for run routes (LGPL); renders .map files on the phone, no network.
+    implementation("org.mapsforge:mapsforge-map-android:0.25.0")
+    implementation("org.mapsforge:mapsforge-themes:0.25.0")
+    testImplementation("junit:junit:4.13.2")
 }
