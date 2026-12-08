@@ -45,6 +45,7 @@ android {
     // MapCropTest needs a real map: ./gradlew testDebugUnitTest -Pmitwit.testMap=/path/to/berlin.map
     testOptions.unitTests.all { t ->
         (project.findProperty("mitwit.testMap") as String?)?.let { t.systemProperty("mitwit.testMap", it) }
+        (project.findProperty("mitwit.testRun") as String?)?.let { t.systemProperty("mitwit.testRun", it) }
     }
 
     compileOptions {

@@ -129,6 +129,17 @@ class MainActivity : Activity() {
         if (intent.getBooleanExtra("settime", false)) setWatchTime()
         intent.getStringExtra("import")?.let { path -> importFrom { File(path).inputStream() } }
         if (intent.getBooleanExtra("dumpruns", false)) dumpRuns()
+        mapHook(intent)
+    }
+
+    /** adb hook `--es map <path> [--ed lat <lat> --ed lon <lon>]`: downloads a map (or the area around a point). */
+    private fun mapHook(intent: Intent) {
+        val path = intent.getStringExtra("map") ?: return
+        val entry = mapIndex.firstOrNull { it.path == path } ?: return log("No map $path")
+        val svc = Intent(this, MapService::class.java).putExtra("path", entry.path).putExtra("bytes", entry.bytes)
+        if (intent.hasExtra("lat")) svc.putExtra("lat", intent.getDoubleExtra("lat", 0.0)).putExtra("lon", intent.getDoubleExtra("lon", 0.0))
+        tab = Tab.WATCH
+        startForegroundService(svc)
     }
 
     /**
@@ -168,6 +179,7 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         intent.getStringExtra("tab")?.let { t -> tab = Tab.valueOf(t.uppercase()); openRunId = null; render() }
         if (intent.getBooleanExtra("dumpruns", false)) dumpRuns()
+        mapHook(intent)
     }
 
     // ---- Navigation ----
