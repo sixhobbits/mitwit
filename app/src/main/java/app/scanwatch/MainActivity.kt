@@ -45,6 +45,8 @@ class MainActivity : Activity() {
     private val logLines = ArrayList<String>()
     private var pendingPermission: (() -> Unit)? = null
     private var pendingRequired: List<String> = emptyList()
+    /** Watch action waiting for the user to turn Bluetooth on. */
+    private var pendingBluetooth: (() -> Unit)? = null
 
     /** Run being viewed on the Runs tab; null shows the list. */
     private var openRunId: Long? = null
@@ -251,6 +253,8 @@ class MainActivity : Activity() {
         body.addView(segmented(Range.entries.map { it.label }, period.range.ordinal) { i ->
             open(Period.of(Range.entries[i], period.latestDay))
         })
+        val grains = period.range.grains
+        val grain = grainFor(period.range)
         body.addView(hrow().apply {
             setPadding(0, dp(6), 0, dp(6))
             addView(arrow("‹", true) { open(period.shift(-1)) })
@@ -261,13 +265,21 @@ class MainActivity : Activity() {
             }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(arrow("›", period.hasNext) { open(period.shift(1)) })
         })
+        if (grains.size > 1) body.addView(segmented(grains.map { it.byLabel }, grains.indexOf(grain)) { i ->
+            prefs.edit().putString("grain.${period.range}", grains[i].name).apply()
+            render()
+        }.apply { layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) } })
         when (tab) {
-            Tab.ACTIVITY -> ActivityScreen(this, db).build(period, body)
-            Tab.SLEEP -> SleepScreen(this, db).build(period, body)
-            Tab.VITALS -> VitalsScreen(this, db).build(period, body)
+            Tab.ACTIVITY -> ActivityScreen(this, db).build(period, grain, body)
+            Tab.SLEEP -> SleepScreen(this, db).build(period, grain, body)
+            Tab.VITALS -> VitalsScreen(this, db).build(period, grain, body)
             Tab.RUNS, Tab.WATCH -> {}
         }
     }
+
+    /** The chart bucket size picked for [range] (remembered per range), or its default. */
+    private fun grainFor(range: Range): Range =
+        prefs.getString("grain.$range", null)?.let { s -> range.grains.firstOrNull { it.name == s } } ?: range.defaultGrain
 
     private fun arrow(s: String, enabled: Boolean, go: () -> Unit) = label(s, 28f, if (enabled) Pal.TEXT else Pal.GRID).apply {
         gravity = Gravity.CENTER
@@ -348,9 +360,54 @@ class MainActivity : Activity() {
                 val (n, range) = db.count(table)
                 addView(statRow(name, if (n == 0L) "none" else "${n.toInt().grouped()} · since ${fmtDate(range[0])}"))
             }
-            addView(label("Nothing leaves this phone. The app only goes online to download a map you pick.", 13f, Pal.SUB)
+            addView(label("Nothing leaves this phone. The app only goes online to download a map you pick, or to check GitHub for an update when you tap the button below.", 13f, Pal.SUB)
                 .apply { setPadding(0, dp(10), 0, 0) })
         })
+        renderUpdateCard()
+    }
+
+    // ---- Updates from GitHub Releases ----
+
+    private val version: String by lazy { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" }
+    /** Result of the last update check: a newer release, or a message to show. */
+    private var update: Updater.Release? = null
+    private var updateNote: String? = null
+
+    private fun renderUpdateCard() = body.addView(card("App").apply {
+        addView(statRow("MitWit version", version))
+        updateNote?.let { addView(label(it, 14f, Pal.SUB).apply { setPadding(0, dp(4), 0, dp(12)) }) }
+        val r = update
+        if (r != null) addView(button("Download and install ${r.version}", busy == null) { installUpdate(r) })
+        else addView(button("Check for updates", busy == null && updateNote != CHECKING, primary = false) { checkForUpdate() },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+    })
+
+    private fun checkForUpdate() {
+        updateNote = CHECKING
+        render()
+        Thread {
+            val (rel, note) = try {
+                val latest = Updater.latest()
+                if (Updater.isNewer(latest.version, version)) latest to "Version ${latest.version} is available."
+                else null to "You have the latest version (${latest.version} is the newest release)."
+            } catch (e: Exception) {
+                null to "Couldn't check for updates: ${e.message}"
+            }
+            main.post { update = rel; updateNote = note; render() }
+        }.start()
+    }
+
+    /** Android only installs from apps the user has allowed; send them to that switch first. */
+    private fun installUpdate(r: Updater.Release) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            android.widget.Toast.makeText(this, "Allow MitWit to install apps, then come back and tap install again", android.widget.Toast.LENGTH_LONG).show()
+            startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:$packageName")))
+            return
+        }
+        background("Downloading update…") {
+            Updater.install(this, r) { pct -> log("Downloading update… $pct%") }
+            log("Downloaded ${r.version}; confirm the install")
+        }
     }
 
     // ---- Offline map ----
@@ -549,7 +606,7 @@ class MainActivity : Activity() {
     private fun fmtDate(t: Long) = Instant.ofEpochSecond(t).atZone(db.zone).format(DateTimeFormatter.ofPattern("d MMM yyyy"))
 
     private fun log(s: String) {
-        android.util.Log.i("ScanWatchLocal", s)
+        android.util.Log.i("MitWit", s)
         main.post {
             logLines.add(s)
             if (busy != null) { busy = s.take(28); syncPill.text = busy }
@@ -576,8 +633,20 @@ class MainActivity : Activity() {
         requestPermissions((required + optional).toTypedArray(), 1)
     }
 
+    /** Runs [action] once Bluetooth permissions are granted and Bluetooth is on, asking Android to turn it on if it's off. */
+    @android.annotation.SuppressLint("MissingPermission")
     private fun withBluetooth(action: () -> Unit) =
-        withPermissions(listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN), action = action)
+        withPermissions(listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)) {
+            val adapter = getSystemService(android.bluetooth.BluetoothManager::class.java).adapter
+            when {
+                adapter == null -> android.widget.Toast.makeText(this, "This phone has no Bluetooth", android.widget.Toast.LENGTH_LONG).show()
+                adapter.isEnabled -> action()
+                else -> {
+                    pendingBluetooth = action
+                    startActivityForResult(Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE), ENABLE_BT)
+                }
+            }
+        }
 
     // ---- Runs ----
 
@@ -652,6 +721,12 @@ class MainActivity : Activity() {
 
     @Deprecated("Activity result API needs AndroidX; the platform callback is enough here.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == ENABLE_BT) {
+            val action = pendingBluetooth
+            pendingBluetooth = null
+            if (resultCode == RESULT_OK) action?.invoke()
+            return
+        }
         val uri = data?.data
         if (requestCode == PICK_ZIP && resultCode == RESULT_OK && uri != null) {
             tab = Tab.WATCH
@@ -675,6 +750,8 @@ class MainActivity : Activity() {
         const val PICK_ZIP = 2
         const val PICK_MAP = 3
         const val EXPORT_GPX = 4
+        const val ENABLE_BT = 5
+        const val CHECKING = "Checking GitHub for a newer release…"
         /** Monday to Friday in the watch's day bits. */
         const val WEEKDAYS = 0x3E
     }

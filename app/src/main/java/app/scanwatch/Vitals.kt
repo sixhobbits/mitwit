@@ -50,8 +50,8 @@ class VitalsScreen(private val a: MainActivity, private val db: Db) {
         Series("Blood oxygen (SpO2)", "spo2", "pct", "%", Pal.SPO2, 0, Better.HIGHER),
     )
 
-    fun build(p: Period, out: LinearLayout) {
-        for (m in metrics) out.addView(a.card(m.title).apply { if (p.range == Range.DAY) day(m, p, this) else span(m, p, this) })
+    fun build(p: Period, grain: Range, out: LinearLayout) {
+        for (m in metrics) out.addView(a.card(m.title).apply { if (p.range == Range.DAY) day(m, p, this) else span(m, p, grain, this) })
     }
 
     private fun fmt(m: Metric, v: Double) = "%.${m.decimals}f".format(v)
@@ -82,24 +82,38 @@ class VitalsScreen(private val a: MainActivity, private val db: Db) {
         return out
     }
 
-    private fun span(m: Metric, p: Period, c: LinearLayout) {
-        val bands = m.bands(p)
-        if (bands.isEmpty()) { c.addView(a.label("No data", 14f, Pal.SUB)); return }
-        val noon = { d: LocalDate -> db.epoch(d) + 43200 }
-        c.addView(a.metric(fmt(m, bands.sumOf { it.avg } / bands.size), m.unit, 32f))
-        c.addView(a.label("Average · range ${fmt(m, bands.minOf { it.min })}–${fmt(m, bands.maxOf { it.max })}", 14f, Pal.SUB))
+    /**
+     * Week and longer: one point per [grain] bucket, the average of its daily averages, with
+     * the bucket's min–max range shaded behind it when there are few enough buckets to read.
+     */
+    private fun span(m: Metric, p: Period, grain: Range, c: LinearLayout) {
+        val daily = m.bands(p)
+        if (daily.isEmpty()) { c.addView(a.label("No data", 14f, Pal.SUB)); return }
+        c.addView(a.metric(fmt(m, daily.sumOf { it.avg } / daily.size), m.unit, 32f))
+        c.addView(a.label("Average · range ${fmt(m, daily.minOf { it.min })}–${fmt(m, daily.maxOf { it.max })}", 14f, Pal.SUB))
         c.addView(compare(m, p))
-        val ticks = when (p.range) {
-            Range.WEEK -> allDays(p).map { noon(it) to it.dayOfWeek.name.take(2).lowercase().replaceFirstChar { ch -> ch.uppercaseChar() } }
-            Range.MONTH -> allDays(p).filter { it.dayOfMonth == 1 || it.dayOfMonth % 5 == 0 }.map { noon(it) to it.dayOfMonth.toString() }
-            else -> months(p).map { db.epoch(it.atDay(15)) to it.format(MONTH_SHORT).take(1) }
-        }
-        val byT = bands.associateBy { noon(it.day) }
+
+        val from = db.epoch(p.start)
+        val to = db.epoch(p.end)
+        // A bucket's point sits in its middle; the first week can start before the period.
+        val mid = { b: Period -> maxOf(from, (db.epoch(b.start) + db.epoch(b.end)) / 2) }
+        val groups = daily.groupBy { Period.of(grain, it.day).start }
+        val buckets = p.buckets(grain)
+        // A day shows its own min–max; longer buckets show the spread of their daily averages,
+        // since a single outlier reading would otherwise stretch the scale and flatten the trend.
+        val agg = buckets.mapNotNull { b ->
+            groups[b.start]?.let { ds ->
+                val avg = ds.sumOf { it.avg } / ds.size
+                mid(b) to (b to if (grain == Range.DAY) ds.single() else Band(b.start, avg, ds.minOf { it.avg }, ds.maxOf { it.avg }))
+            }
+        }.toMap()
+        val ticks = buckets.mapNotNull { b -> bucketLabel(p, grain, b)?.let { mid(b) to it } }
+        val bucketSecs = (db.epoch(buckets[0].end) - db.epoch(buckets[0].start))
         c.addView(LineChart(
-            a, bands.map { Point(noon(it.day), it.avg) }, m.color, db.epoch(p.start), db.epoch(p.end), ticks,
-            { pt -> byT[pt.t]!!.let { "${it.day.format(DAY_FMT)} · ${fmt(m, it.avg)} (${fmt(m, it.min)}–${fmt(m, it.max)})" } },
-            bands = if (p.range == Range.YEAR) emptyList() else bands.map { Triple(noon(it.day), it.min, it.max) },
-            gap = 3 * 86400L,
+            a, agg.map { (t, v) -> Point(t, v.second.avg) }, m.color, from, to, ticks,
+            { pt -> agg.getValue(pt.t).let { (b, v) -> "${bucketName(p, b)} · ${fmt(m, v.avg)} (${if (grain == Range.DAY) "" else "days "}${fmt(m, v.min)}–${fmt(m, v.max)})" } },
+            bands = if (agg.size > 62) emptyList() else agg.map { (t, v) -> Triple(t, v.second.min, v.second.max) },
+            gap = 3 * bucketSecs,
         ))
     }
 }

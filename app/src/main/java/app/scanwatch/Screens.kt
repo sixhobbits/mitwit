@@ -4,7 +4,6 @@ import android.view.Gravity
 import android.widget.LinearLayout
 import java.time.Instant
 import java.time.LocalDate
-import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.abs
@@ -15,19 +14,44 @@ import kotlin.math.sin
 
 internal val DAY_FMT = DateTimeFormatter.ofPattern("EEE d MMM")
 private val HHMM = DateTimeFormatter.ofPattern("HH:mm")
-internal val MONTH_SHORT = DateTimeFormatter.ofPattern("MMM")
 
 internal fun hhmm(t: Long, zone: ZoneId) = Instant.ofEpochSecond(t).atZone(zone).format(HHMM)
 
-/** Bar labels: every weekday for a week, every 5th day for a month, months for a year. */
-private fun dayLabel(p: Period, d: LocalDate): String? = when (p.range) {
-    Range.WEEK -> d.dayOfWeek.name.take(2).lowercase().replaceFirstChar { c -> c.uppercaseChar() }
-    else -> if (d.dayOfMonth == 1 || d.dayOfMonth % 5 == 0) d.dayOfMonth.toString() else null
+private fun monthInitial(d: LocalDate) = d.format(DateTimeFormatter.ofPattern("MMM")).take(1)
+
+/** Years on a 10-year axis are shortened to '17 so they fit. */
+private fun yearLabel(p: Period, d: LocalDate) = if (p.range == Range.TEN_YEARS) "'%02d".format(d.year % 100) else d.year.toString()
+
+/**
+ * Sparse x-axis label for bucket [b] of [p] charted by [grain]: weekdays across a week, every
+ * 5th day across a month, month initials across a year, years across 5 or 10 years.
+ */
+internal fun bucketLabel(p: Period, grain: Range, b: Period): String? {
+    val d = b.start
+    return when (grain) {
+        Range.DAY -> when (p.range) {
+            Range.WEEK -> d.dayOfWeek.name.take(2).lowercase().replaceFirstChar { c -> c.uppercaseChar() }
+            Range.MONTH -> if (d.dayOfMonth == 1 || d.dayOfMonth % 5 == 0) d.dayOfMonth.toString() else null
+            else -> if (d.dayOfMonth == 1) monthInitial(d) else null
+        }
+        Range.WEEK -> when {
+            p.range == Range.MONTH -> d.dayOfMonth.toString()
+            d < p.start -> null
+            p.range == Range.YEAR -> if (d.dayOfMonth <= 7) monthInitial(d) else null
+            else -> if (d.dayOfYear <= 7) yearLabel(p, d) else null
+        }
+        Range.MONTH -> if (!p.multiYear) monthInitial(d) else if (d.monthValue == 1) yearLabel(p, d) else null
+        else -> yearLabel(p, d)
+    }
 }
 
-/** All day buckets of a week/month, including future days (drawn empty). */
-internal fun allDays(p: Period) = generateSequence(p.start) { it.plusDays(1) }.takeWhile { it < p.end }.toList()
-internal fun months(p: Period) = (0 until 12).map { YearMonth.of(p.start.year, it + 1) }
+/** Bucket name for tooltips and summaries, e.g. "Tue 3 Mar", "Week of 2 Mar", "Mar 2024", "2024". */
+internal fun bucketName(p: Period, b: Period): String = when (b.range) {
+    Range.DAY -> b.start.format(DateTimeFormatter.ofPattern(if (p.multiYear) "d MMM yyyy" else "EEE d MMM"))
+    Range.WEEK -> "Week of " + b.start.format(DateTimeFormatter.ofPattern(if (p.multiYear) "d MMM yyyy" else "d MMM"))
+    Range.MONTH -> b.start.format(DateTimeFormatter.ofPattern(if (p.multiYear) "MMM yyyy" else "MMMM"))
+    else -> b.start.year.toString()
+}
 
 /** Whether a rise is good (green), bad (red) or neither (grey). */
 enum class Better { HIGHER, LOWER, NEITHER }
@@ -41,7 +65,7 @@ fun MainActivity.comparison(p: Period, value: (Period) -> Double?, delta: (Doubl
     val cur = value(p) ?: return box
     val others = buildList {
         add(p.prevLabel to p.shift(-1))
-        if (p.range != Range.YEAR) add(p.yearAgoLabel to p.yearAgo())
+        if (p.hasYearAgo) add(p.yearAgoLabel to p.yearAgo())
     }
     for ((name, other) in others) {
         val o = value(other)?.takeIf { it != 0.0 } ?: continue
@@ -74,11 +98,7 @@ class ActivityScreen(private val a: MainActivity, private val db: Db) {
     private fun compare(p: Period) =
         a.comparison(p, ::steps, { "%,d".format(it.roundToInt()) }, Better.HIGHER)
 
-    fun build(p: Period, out: LinearLayout) = when (p.range) {
-        Range.DAY -> day(p.start, out)
-        Range.YEAR -> year(p, out)
-        else -> span(p, out)
-    }
+    fun build(p: Period, grain: Range, out: LinearLayout) = if (p.range == Range.DAY) day(p.start, out) else span(p, grain, out)
 
     private fun day(d: LocalDate, out: LinearLayout) {
         val day = db.days(d, d.plusDays(1))[d]
@@ -118,52 +138,35 @@ class ActivityScreen(private val a: MainActivity, private val db: Db) {
         })
     }
 
-    private fun span(p: Period, out: LinearLayout) {
-        val data = db.days(p.start, p.end)
-        val past = p.days.mapNotNull { data[it] }.filter { it.steps > 0 }
-        val avg = if (past.isEmpty()) 0 else past.sumOf { it.steps } / past.size
+    /**
+     * Week and longer: one bar per [grain] bucket. A day bar is that day's steps; longer
+     * buckets show the average per day over the days with data.
+     */
+    private fun span(p: Period, grain: Range, out: LinearLayout) {
+        val data = db.days(p.start, p.end).values.filter { it.steps > 0 && it.day <= LocalDate.now() }
+        val groups = data.groupBy { Period.of(grain, it.day).start }
+        val perDay = { ds: List<Day> -> if (ds.isEmpty()) 0 else ds.sumOf { it.steps } / ds.size }
+        val buckets = p.buckets(grain)
+        val unit = if (grain == Range.DAY) "" else "/day"
         out.addView(a.card().apply {
             addView(a.label("Daily average", 13f, Pal.SUB, MEDIUM))
-            addView(a.metric(avg.grouped(), "steps"))
-            addView(a.label("${past.sumOf { it.steps }.grouped()} steps · %.1f km in total".format(past.sumOf { it.dist } / 1000), 14f, Pal.SUB))
+            addView(a.metric(perDay(data).grouped(), "steps"))
+            addView(a.label("${data.sumOf { it.steps }.grouped()} steps · %,.1f km in total".format(data.sumOf { it.dist } / 1000), 14f, Pal.SUB))
             addView(compare(p))
-            val days = allDays(p)
-            addView(BarChart(a, days.map { d ->
-                val s = data[d]?.steps ?: 0
-                Bar(listOf(s.toDouble() to if (s >= goal) Pal.STEPS else Pal.alpha(Pal.STEPS, 0.6f)), dayLabel(p, d),
-                    "${d.format(DAY_FMT)} · ${s.grouped()}")
-            }, goal = goal.toDouble(), yLabel = ::short) { a.open(Period.of(Range.DAY, days[it])) })
+            addView(BarChart(a, buckets.map { b ->
+                val v = perDay(groups[b.start].orEmpty())
+                Bar(listOf(v.toDouble() to if (v >= goal) Pal.STEPS else Pal.alpha(Pal.STEPS, 0.6f)), bucketLabel(p, grain, b),
+                    "${bucketName(p, b)} · ${v.grouped()}$unit")
+            }, goal = goal.toDouble(), yLabel = ::short) { a.open(buckets[it]) })
         })
         out.addView(a.card("Summary").apply {
-            addView(a.statRow("Goal reached", "${past.count { it.steps >= goal }} of ${p.days.size} days"))
-            past.maxByOrNull { it.steps }?.let { addView(a.statRow("Best day", "${it.day.format(DAY_FMT)} · ${it.steps.grouped()}")) }
-            addView(a.statRow("Distance", "%.1f km".format(past.sumOf { it.dist } / 1000)))
-            addView(a.statRow("Active calories", "${past.sumOf { it.kcal }.roundToInt().grouped()} kcal"))
-        })
-    }
-
-    private fun year(p: Period, out: LinearLayout) {
-        val data = db.days(p.start, p.end).values.filter { it.steps > 0 }
-        val byMonth = data.groupBy { YearMonth.from(it.day) }
-        val avg = if (data.isEmpty()) 0 else data.sumOf { it.steps } / data.size
-        out.addView(a.card().apply {
-            addView(a.label("Daily average", 13f, Pal.SUB, MEDIUM))
-            addView(a.metric(avg.grouped(), "steps"))
-            addView(a.label("${data.sumOf { it.steps }.grouped()} steps · %,.0f km in total".format(data.sumOf { it.dist } / 1000), 14f, Pal.SUB))
-            addView(compare(p))
-            val months = months(p)
-            addView(BarChart(a, months.map { m ->
-                val days = byMonth[m].orEmpty()
-                val v = if (days.isEmpty()) 0 else days.sumOf { it.steps } / days.size
-                Bar(listOf(v.toDouble() to Pal.STEPS), m.format(MONTH_SHORT).take(1), "${m.format(MONTH_SHORT)} · ${v.grouped()}/day")
-            }, goal = goal.toDouble(), yLabel = ::short) { a.open(Period.of(Range.MONTH, months[it].atDay(1))) })
-        })
-        out.addView(a.card("Summary").apply {
-            addView(a.statRow("Goal reached", "${data.count { it.steps >= goal }} days"))
-            byMonth.maxByOrNull { (_, v) -> v.sumOf { it.steps } / v.size }?.let { (m, v) ->
-                addView(a.statRow("Best month", "${m.format(DateTimeFormatter.ofPattern("MMMM"))} · ${(v.sumOf { it.steps } / v.size).grouped()}/day"))
+            val goalDays = data.count { it.steps >= goal }
+            addView(a.statRow("Goal reached", if (p.range <= Range.MONTH) "$goalDays of ${p.days.size} days" else "${goalDays.grouped()} days"))
+            if (grain != Range.DAY) groups.maxByOrNull { perDay(it.value) }?.let { (start, ds) ->
+                addView(a.statRow("Best ${grain.label.lowercase()}", "${bucketName(p, Period(grain, start))} · ${perDay(ds).grouped()}/day"))
             }
-            data.maxByOrNull { it.steps }?.let { addView(a.statRow("Best day", "${it.day.format(DAY_FMT)} · ${it.steps.grouped()}")) }
+            data.maxByOrNull { it.steps }?.let { addView(a.statRow("Best day", "${bucketName(p, Period(Range.DAY, it.day))} · ${it.steps.grouped()}")) }
+            addView(a.statRow("Distance", "%,.1f km".format(data.sumOf { it.dist } / 1000)))
             addView(a.statRow("Active calories", "${data.sumOf { it.kcal }.roundToInt().grouped()} kcal"))
         })
     }
@@ -173,11 +176,7 @@ private fun short(v: Double) = if (v >= 1000) "%.0fk".format(v / 1000).replace("
 
 class SleepScreen(private val a: MainActivity, private val db: Db) {
 
-    fun build(p: Period, out: LinearLayout) = when (p.range) {
-        Range.DAY -> night(p.start, out)
-        Range.YEAR -> year(p, out)
-        else -> span(p, out)
-    }
+    fun build(p: Period, grain: Range, out: LinearLayout) = if (p.range == Range.DAY) night(p.start, out) else span(p, grain, out)
 
     private fun night(d: LocalDate, out: LinearLayout) {
         val n = db.mainNights(d, d.plusDays(1))[d]
@@ -216,31 +215,19 @@ class SleepScreen(private val a: MainActivity, private val db: Db) {
         n.deep / 3600.0 to Pal.DEEP, n.light / 3600.0 to Pal.LIGHT, n.rem / 3600.0 to Pal.REM, n.awake / 3600.0 to Pal.AWAKE,
     )
 
-    private fun span(p: Period, out: LinearLayout) {
+    /** Week and longer: one stacked bar per [grain] bucket, the average night's stages in it. */
+    private fun span(p: Period, grain: Range, out: LinearLayout) {
         val nights = db.mainNights(p.start, p.end)
+        val groups = nights.entries.groupBy({ Period.of(grain, it.key).start }, { it.value })
         val list = nights.values.toList()
         summaryCard(out, p, list, "Average per night") {
-            val days = allDays(p)
-            addView(BarChart(a, days.map { d ->
-                val n = nights[d]
-                Bar(stackOf(n), dayLabel(p, d), "${d.format(DAY_FMT)} · ${if (n != null) hm(n.asleep) else "–"}")
-            }, goal = 8.0, yLabel = { "${it.toInt()}h" }) { a.open(Period.of(Range.DAY, days[it])) })
-        }
-        stageCard(out, list)
-    }
-
-    private fun year(p: Period, out: LinearLayout) {
-        val nights = db.mainNights(p.start, p.end)
-        val byMonth = nights.entries.groupBy({ YearMonth.from(it.key) }, { it.value })
-        val list = nights.values.toList()
-        summaryCard(out, p, list, "Average per night") {
-            val months = months(p)
-            addView(BarChart(a, months.map { m ->
-                val ns = byMonth[m].orEmpty()
+            val buckets = p.buckets(grain)
+            addView(BarChart(a, buckets.map { b ->
+                val ns = groups[b.start].orEmpty()
                 val avg = if (ns.isEmpty()) null else Night(0, 0, ns.sumOf { it.light } / ns.size, ns.sumOf { it.deep } / ns.size,
                     ns.sumOf { it.rem } / ns.size, ns.sumOf { it.awake } / ns.size, 0, 0, 0, 0, 0)
-                Bar(stackOf(avg), m.format(MONTH_SHORT).take(1), "${m.format(MONTH_SHORT)} · ${if (avg != null) hm(avg.asleep) else "–"}")
-            }, goal = 8.0, yLabel = { "${it.toInt()}h" }) { a.open(Period.of(Range.MONTH, months[it].atDay(1))) })
+                Bar(stackOf(avg), bucketLabel(p, grain, b), "${bucketName(p, b)} · ${if (avg != null) hm(avg.asleep) else "–"}")
+            }, goal = 8.0, yLabel = { "${it.toInt()}h" }) { a.open(buckets[it]) })
         }
         stageCard(out, list)
     }

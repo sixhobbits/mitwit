@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "scanwatch-local"
+rootProject.name = "mitwit"
 include(":app")

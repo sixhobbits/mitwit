@@ -4,7 +4,8 @@ An open-source Android app that reads your data straight from a Withings ScanWat
 Bluetooth and shows it on your phone, without the Withings app or Withings servers.
 
 Nothing it reads or records ever leaves the phone. Its only network access is downloading
-an offline map you pick (see Runs). It never
+an offline map you pick (see Runs) and, when you tap "Check for updates", asking GitHub for
+the latest release. It never
 deletes data on the watch, so the official Withings app keeps working alongside it if you
 still use it. The only things it changes on the watch are the clock and the alarms.
 
@@ -20,6 +21,10 @@ Not affiliated with or endorsed by Withings.
   rate and SpO2.
 - Every summary compares the period with the one before it and with the same period a
   year earlier.
+- Each tab shows a day, week, month, year, 5 years or 10 years. Longer ranges can be
+  charted by day, week, month or year (years and longer default to monthly averages); the
+  choice is remembered per range. Vitals charted by week or longer shade the spread of
+  daily averages rather than raw extremes, so outlier readings don't flatten the trend.
 
 ## Runs
 
@@ -71,6 +76,16 @@ the same protocol may work.
 Download the APK from [Releases](../../releases) on your phone and open it (allow
 installing from your browser when Android asks). Updates install over the top and keep
 your data.
+
+After that, the App card at the bottom of the Watch tab shows the installed version and
+has a "Check for updates" button. If a newer release exists it downloads the APK from
+GitHub and Android asks you to confirm the update (the first time, Android asks you to
+allow MitWit to install apps).
+
+Releases must be tagged `vX.Y` with the APK attached as `mitwit-X.Y.apk`, and
+`versionName` in `app/build.gradle.kts` must match. The app reads the newest tag from the
+`releases/latest` redirect rather than the GitHub API, whose limit of 60 requests an hour
+per IP is easy to exhaust on shared networks.
 
 ## Getting your watch secret
 
@@ -127,6 +142,8 @@ keyPassword=…
 - `Db.kt`: one SQLite database; daily totals and sleep sessions are derived from the
   minute data.
 - `Importer.kt`: the Withings export importer.
+- `Period.kt`: ranges, their chart buckets (`buckets(grain)`) and comparisons.
+- `Updater.kt`: the update check and in-app install through `PackageInstaller`.
 
 ## License
 

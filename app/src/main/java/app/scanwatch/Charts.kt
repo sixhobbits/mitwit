@@ -112,7 +112,8 @@ class BarChart(
             }
             b.label?.let {
                 text.color = if (i == selected) Pal.TEXT else Pal.SUB
-                c.drawText(it, cx - text.measureText(it) / 2, height - context.dpf(5), text)
+                val w = text.measureText(it)
+                c.drawText(it, (cx - w / 2).coerceIn(0f, width - rightPad - w), height - context.dpf(5), text)
                 text.color = Pal.SUB
             }
         }
