@@ -19,6 +19,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowInsets
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
@@ -250,9 +251,24 @@ class MainActivity : Activity() {
 
         // Switching range keeps the most recent day of the period being viewed, so Year → Day
         // lands on today (or the last day of a past year), not on 1 January.
-        body.addView(segmented(Range.entries.map { it.label }, period.range.ordinal) { i ->
-            open(Period.of(Range.entries[i], period.latestDay))
-        })
+        // Day–Year get their own segments; the rarely used multi-year ranges share a fifth one that
+        // opens a menu, so the common segments stay wide enough to tap easily.
+        val main = listOf(Range.DAY, Range.WEEK, Range.MONTH, Range.YEAR)
+        val more = if (period.multiYear) "${period.range.label} ▾" else "More ▾"
+        lateinit var rangeBar: LinearLayout
+        rangeBar = segmented(main.map { it.label } + more, main.indexOf(period.range).takeIf { it >= 0 } ?: main.size) { i ->
+            if (i < main.size) return@segmented open(Period.of(main[i], period.latestDay))
+            PopupMenu(this, rangeBar.getChildAt(i)).apply {
+                menu.add(0, Range.FIVE_YEARS.ordinal, 0, "5 years")
+                menu.add(0, Range.TEN_YEARS.ordinal, 1, "10 years")
+                setOnMenuItemClickListener { item ->
+                    open(Period.of(Range.entries[item.itemId], period.latestDay))
+                    true
+                }
+                show()
+            }
+        }
+        body.addView(rangeBar)
         val grains = period.range.grains
         val grain = grainFor(period.range)
         body.addView(hrow().apply {
