@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Mock Withings ScanWatch 2: a deterministic watch-side state machine for the WPP/BLE protocol.
 
-It speaks the same framing as the real watch and is driven byte-for-byte by the phone side,
-so Kotlin unit tests can replay a whole association or sync session without any BLE hardware.
+It speaks the watch's framing, for tracing a session by hand without BLE hardware. It models
+what is understood of the protocol, so it doesn't prove what a real watch accepts. The Kotlin
+unit tests use their own simulation (MockWatch.kt), not this one.
 
 Layers modelled (the ones that matter for the association feature):
   * WPP framing: u8 0x01 | u16 cmd | u16 payload_len | payload, big-endian, TLV payload.
   * The 0xFD77 advertisement identity (salt + folded SHA1 of the advertise key).
   * The PROBE / CHALLENGE / PROBE_REPLY authentication exchange.
-  * INITIAL_CONNECT, SETUP_FINISHED, SYNC_OK, SET_TIME, BATTERY, alarm commands.
+  * INITIAL_CONNECT, ASSOCIATION_KEYS_SET, SETUP_FINISHED, SYNC_OK, SET_TIME, BATTERY, alarm commands.
 
 Two watch states drive the behaviour:
   FRESH       never associated; INITIAL_CONNECT is accepted and starts the setup handshake.
@@ -42,7 +43,7 @@ CMD_SET_ALARMS = 325
 CMD_GET_ALARMS = 326
 CMD_SET_ALARM_ENABLED = 2331
 CMD_SETUP_FINISHED = 275
-CMD_SET_USER = 1282
+CMD_ASSOCIATION_KEYS_SET = 308
 
 OBJ_NULL = 256
 OBJ_CMD_ERROR = 272
@@ -56,8 +57,8 @@ OBJ_ALARM = 1298
 OBJ_ALARM_NAME = 1300
 OBJ_ALARM_STATUS = 2329
 OBJ_VERSION = 2401
-OBJ_USER = 1282
-OBJ_USER_SECRET = 1299
+OBJ_ACCOUNT_KEY = 309
+OBJ_ADV_KEY = 310
 
 CH_PHONE = 0
 CH_WATCH = 1
@@ -73,7 +74,7 @@ class Scenario(Enum):
     FRESH_PAIR = auto()          # never associated: INITIAL_CONNECT accepted, setup proceeds
     FRESH_PAIR_THEN_REAUTH = auto()  # after setup, the watch is associated and re-auth works
     ALREADY_ASSOCIATED = auto()  # INITIAL_CONNECT refused with error -5
-    REFUSE_PAIRING = auto()      # INITIAL_CONNECT refused with a generic error
+    REFUSE_PAIRING = auto()      # INITIAL_CONNECT refused with error -1
     SYNC_REQUEST_MIDWAY = auto() # watch initiates a SYNC_REQUEST during the session
     DROP_MIDWAY = auto()         # watch stops answering (timeout path)
     CHUNKED_FRAMES = auto()      # replies are split across several notifications
@@ -99,8 +100,9 @@ class MockWatch:
     def __init__(self, scenario: Scenario = Scenario.FRESH_PAIR, seed: int = 42):
         self.scenario = scenario
         self.rnd = random.Random(seed)
-        self.state = WatchState.FRESH
+        self.state = WatchState.ASSOCIATED if scenario == Scenario.ALREADY_ASSOCIATED else WatchState.FRESH
         self.secret = "2EM5zNP37QzM00hmP6BFTD92nG15XwNd"  # what an associated watch checks
+        self.adv_key = self.secret  # what the advertisement identity is derived from
         self.authenticated = False
         self.setup_done = False
         self.time_set = None
@@ -138,7 +140,7 @@ class MockWatch:
     def advertisement(self) -> bytes:
         """2-byte header (version, model) then a type-3 identity entry."""
         salt = bytes([0xA1, 0xB2])
-        mixed = bytes((self.secret.encode()[i] ^ salt[i % len(salt)]) for i in range(len(self.secret)))
+        mixed = bytes((self.adv_key.encode()[i] ^ salt[i % len(salt)]) for i in range(len(self.adv_key)))
         d = hashlib.sha1(mixed).digest()
         want = bytearray(d[:2])
         for j in range(2, len(d)):
@@ -175,9 +177,9 @@ class MockWatch:
         d = dict(tlvs)
 
         if channel == CH_WATCH and cmd == CMD_SYNC_REQUEST:
-            # The watch asks to sync; the phone should echo it back (WatchClient does).
+            # The phone's reply to our own sync request; answering it would loop forever.
             self.sync_request_pending = False
-            return self._encode(CMD_SYNC_REQUEST | (CH_WATCH << 14), [])
+            return None
 
         if cmd == CMD_PROBE:
             return self._on_probe(d)
@@ -206,8 +208,8 @@ class MockWatch:
         if cmd == CMD_SET_ALARM_ENABLED:
             self.alarm_enabled = d.get(OBJ_ALARM_STATUS, b"\x01") != b"\x00"
             return self._encode(CMD_SET_ALARM_ENABLED, [])
-        if cmd == CMD_SET_USER:  # association keys handed over by the phone
-            return self._on_set_user(d)
+        if cmd == CMD_ASSOCIATION_KEYS_SET:
+            return self._on_association_keys(d)
         if cmd == CMD_SETUP_FINISHED:
             return self._on_setup_finished()
         # Unknown command: the watch stays silent (timeout on the phone side).
@@ -219,7 +221,6 @@ class MockWatch:
             # whatever the phone answers (documented open question 3.7-1).
             self.challenge_sent = self.rnd.randbytes(16)
             self._expect_phone_challenge = True
-            self.state = WatchState.PAIRING_IN_PROGRESS
             body = _len_prefixed(DEVICE_MAC) + _len_prefixed(self.challenge_sent)
             return self._encode(CMD_CHALLENGE, [(OBJ_PROBE_CHALLENGE, body)])
         # Associated watch: challenge with the stored secret.
@@ -249,9 +250,9 @@ class MockWatch:
             return self._encode(CMD_INITIAL_CONNECT, [])
         if self.state == WatchState.FRESH:
             if self.scenario == Scenario.REFUSE_PAIRING:
-                return self._error(CMD_INITIAL_CONNECT, -5)
+                return self._error(CMD_INITIAL_CONNECT, -1)
             # Accepted: the watch moves to PAIRING_IN_PROGRESS and waits for the
-            # setup sequence (SET_USER with the generated secret, SET_TIME, SETUP_FINISHED).
+            # setup sequence (ASSOCIATION_KEYS_SET, SET_TIME, SETUP_FINISHED).
             self.state = WatchState.PAIRING_IN_PROGRESS
             return self._encode(CMD_INITIAL_CONNECT, [])
         # Already associated and not authenticated: refuse until the phone does.
@@ -264,12 +265,10 @@ class MockWatch:
             return self._encode(CMD_SETUP_FINISHED, [])
         return self._error(CMD_SETUP_FINISHED, -5)
 
-    def _on_set_user(self, d):
-        # The phone hands over its association keys; store the secret if present.
-        sec = d.get(OBJ_USER_SECRET)
-        if sec:
-            self.secret = sec[1:].decode()  # strip length byte
-        return self._encode(CMD_SET_USER, [])
+    def _on_association_keys(self, d):
+        self.secret = d[OBJ_ACCOUNT_KEY][5:].decode()  # u32 account id, then a length byte
+        self.adv_key = d[OBJ_ADV_KEY][1:].decode()
+        return self._encode(CMD_ASSOCIATION_KEYS_SET, [])
 
     def _error(self, cmd: int, code: int) -> bytes:
         return self._encode(CMD_ERROR, [(OBJ_CMD_ERROR, struct.pack(">Hi", cmd, code))])
@@ -299,12 +298,12 @@ def _scenario_trace(name: str):
     """Build a deterministic (phone_frames, description) pair for a named scenario."""
     w = MockWatch(_SCENARIOS[name])
     if name == "fresh-pair":
-        # Association sequence per spec 4.1.5: INITIAL_CONNECT -> SET_USER (generated
-        # secret) -> SET_TIME -> SETUP_FINISHED. No challenge needed on a fresh watch.
+        # Same sequence as Pairing.kt. No challenge needed on a fresh watch.
         secret = "aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"
         phone = [
             _frame(CMD_INITIAL_CONNECT),
-            _frame(CMD_SET_USER, [(OBJ_USER, b""), (OBJ_USER_SECRET, _len_prefixed(secret.encode()))]),
+            _frame(CMD_ASSOCIATION_KEYS_SET, [(OBJ_ACCOUNT_KEY, struct.pack(">I", 123456) + _len_prefixed(secret.encode())),
+                                              (OBJ_ADV_KEY, _len_prefixed(secret.encode()))]),
             _frame(CMD_SET_TIME, [(OBJ_TIME, struct.pack(">IiII", 1766000000, 3600, 1767000000, 3600))]),
             _frame(CMD_SETUP_FINISHED),
         ]

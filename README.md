@@ -7,7 +7,8 @@ Nothing it reads or records ever leaves the phone. Its only network access is do
 an offline map you pick (see Runs) and, when you tap "Check for updates", asking GitHub for
 the latest release. It never
 deletes data on the watch, so the official Withings app keeps working alongside it if you
-still use it. The only things it changes on the watch are the clock and the alarms.
+still use it. The only things it changes on the watch are the clock and the alarms, unless
+you pair a reset watch with it (see Pairing), which also gives the watch new keys.
 
 Not affiliated with or endorsed by Withings.
 
@@ -87,7 +88,21 @@ Releases must be tagged `vX.Y` with the APK attached as `mitwit-X.Y.apk`, and
 `releases/latest` redirect rather than the GitHub API, whose limit of 60 requests an hour
 per IP is easy to exhaust on shared networks.
 
-## Getting your watch secret
+## Pairing a reset watch
+
+A watch that has been unlinked in the Withings app or factory-reset can be paired without
+the Withings app: hold it next to the phone, open the Watch tab, tap "Pair a watch" and
+pick it. MitWit generates a secret, gives it to the watch and runs a first sync.
+
+The Bluetooth link isn't encrypted for a watch paired this way: someone nearby with the
+right equipment could capture the secret during pairing, and your health data during every
+sync.
+
+This replaces the saved secret.
+
+To keep using a watch that's linked to the Withings app, get its secret instead:
+
+## If you don't want to factory-reset: Get your former watch secret
 
 The watch only talks to a phone that knows the secret the Withings app set when you paired
 it. The Withings app sends it to the watch in plain text on every sync, so you can read it
@@ -131,7 +146,9 @@ keyPassword=…
 - `WatchClient.kt`: finds the watch by the identity in its 0xFD77 advertisement (it uses a
   random Bluetooth address), connects over BLE, and authenticates with
   SHA1(challenge ‖ MAC ‖ secret).
-- `Wpp.kt`: the Withings framing (`01 | cmd | len | [type | len | data]*`).
+- `Wpp.kt`: the Withings framing (`01 | cmd | len | [type | len | data]*`);
+  `WppSession.kt`: requests, replies and login on top of it.
+- `Pairing.kt`: pairs a reset watch (cmds 273, 308, 1281, 275).
 - `Settings.kt`: set time (cmd 1281), read alarms (326), write alarms (325) and the
   overall alarm switch (2331); formats follow Gadgetbridge's Withings support.
 - `Sync.kt`: sets the time, reads alarms, battery, activity/sleep, heart rate, SpO2, temperature, HRV and

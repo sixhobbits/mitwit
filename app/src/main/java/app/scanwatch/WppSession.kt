@@ -4,16 +4,13 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
- * The WPP request/response layer, decoupled from BLE so it can be unit-tested against
- * [MockTransport] (and against the Python mock in tools/mock_scanwatch2.py).
- *
- * [WatchClient] supplies a [BleTransport] in production; tests supply an in-memory one
- * backed by the watch state machine. Everything above the byte level (commands, TLVs,
- * the challenge exchange, the association sequence) lives here.
+ * The WPP request/response layer: commands, replies and the login exchange. It's separate
+ * from BLE ([WatchClient] supplies the [Transport]) so it can be tested without a watch.
  */
 class WppSession(
     private val transport: Transport,
     private val log: (String) -> Unit = {},
+    private val timeoutMs: Long = 20000,
 ) {
     private val frames = LinkedBlockingQueue<Frame>()
     private val assembler = FrameAssembler { frames.put(it) }
@@ -22,15 +19,18 @@ class WppSession(
         private set
 
     init {
-        transport.onFrame = { assembler.feed(it) }
+        transport.onReceive = { assembler.feed(it) }
     }
 
     fun send(frame: Frame) {
         transport.send(frame.encode())
     }
 
-    /** Next frame for [cmd]; answers watch-initiated sync requests and skips unrelated frames. */
-    fun nextFrame(cmd: Int, timeoutMs: Long = 20000): Frame {
+    /**
+     * Next frame for [cmd]; answers watch-initiated sync requests and skips unrelated frames.
+     * Throws if the watch reports an error for [sent], the command being answered.
+     */
+    fun nextFrame(cmd: Int, sent: Int = cmd): Frame {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
             val left = deadline - System.currentTimeMillis()
@@ -44,7 +44,7 @@ class WppSession(
             if (f.cmd == cmd) return f
             if (f.cmd == Cmd.ERROR) {
                 val e = f.first(Obj.CMD_ERROR)?.buf()
-                if (e != null && u16(e) == cmd) throw WatchRejectedException(cmd, e.int.toLong())
+                if (e != null && u16(e) == sent) throw WatchRejectedException(sent, e.int.toLong())
             }
         }
     }
@@ -88,7 +88,11 @@ class WppSession(
             Tlv(Obj.PROBE_CHALLENGE, lenPrefixed(mac) + lenPrefixed(ours)),
         )))
 
-        val reply = nextFrame(Cmd.PROBE)
+        val reply = try {
+            nextFrame(Cmd.PROBE, sent = Cmd.CHALLENGE)
+        } catch (e: WatchRejectedException) {
+            throw WatchException("The watch refused the saved secret (error ${e.code})")
+        }
         val pr = reply.first(Obj.PROBE_REPLY)?.buf() ?: throw WatchException("Authentication failed: no probe reply")
         pr.int
         deviceName = String(pr.readLenPrefixed())
@@ -98,40 +102,8 @@ class WppSession(
     }
 }
 
-/** Byte-level transport. [onFrame] is called with each received chunk; [send] writes one chunk. */
+/** Byte-level link. [onReceive] is called with each chunk received, which may be part of a frame; [send] writes a whole frame. */
 interface Transport {
-    var onFrame: ((ByteArray) -> Unit)?
+    var onReceive: ((ByteArray) -> Unit)?
     fun send(bytes: ByteArray)
-    fun close()
-}
-
-/** In-memory transport for tests: pairs a [WppSession] with a watch state machine. */
-class MockTransport(private val watch: MockWatchSide) : Transport {
-    override var onFrame: ((ByteArray) -> Unit)? = null
-
-    override fun send(bytes: ByteArray) {
-        // Reassemble into frames, feed each to the watch, push replies back.
-        pending += bytes
-        while (true) {
-            val frame = extractFrame(pending) ?: break
-            pending = pending.drop(frame.size).toByteArray()
-            val reply = watch.step(frame) ?: continue
-            onFrame?.invoke(reply)
-        }
-    }
-
-    override fun close() {}
-
-    private var pending = ByteArray(0)
-
-    private fun extractFrame(b: ByteArray): ByteArray? {
-        if (b.size < 5 || b[0] != 1.toByte()) return null
-        val need = 5 + (((b[3].toInt() and 0xFF) shl 8) or (b[4].toInt() and 0xFF))
-        return if (b.size >= need) b.copyOf(need) else null
-    }
-}
-
-/** Minimal watch side for [MockTransport]: step(frame) -> reply bytes or null. */
-interface MockWatchSide {
-    fun step(frame: ByteArray): ByteArray?
 }

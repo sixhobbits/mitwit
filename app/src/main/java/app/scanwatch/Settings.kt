@@ -37,24 +37,27 @@ data class Alarm(
     }
 }
 
+/**
+ * Time{utc u32, utc offset s32, next DST change u32, offset after it s32}, all seconds.
+ * Zones without DST send 0 for the change and the current offset after it.
+ */
+internal fun timeTlv(zone: ZoneId = ZoneId.systemDefault()): Tlv {
+    val now = Instant.now()
+    val offset = zone.rules.getOffset(now).totalSeconds
+    val next = zone.rules.nextTransition(now)
+    return Tlv(Obj.TIME, ByteBuffer.allocate(16)
+        .putInt(now.epochSecond.toInt())
+        .putInt(offset)
+        .putInt(next?.instant?.epochSecond?.toInt() ?: 0)
+        .putInt(next?.offsetAfter?.totalSeconds ?: offset)
+        .array())
+}
+
 /** Commands that change the watch: clock and alarms. Call inside [WatchClient.session]. */
 class WatchSettings(private val client: WatchClient, private val log: (String) -> Unit) {
 
-    /**
-     * Time{utc u32, utc offset s32, next DST change u32, offset after it s32}, all seconds.
-     * Zones without DST send 0 for the change and the current offset after it.
-     */
     fun setTime(zone: ZoneId = ZoneId.systemDefault()) {
-        val now = Instant.now()
-        val offset = zone.rules.getOffset(now).totalSeconds
-        val next = zone.rules.nextTransition(now)
-        val data = ByteBuffer.allocate(16)
-            .putInt(now.epochSecond.toInt())
-            .putInt(offset)
-            .putInt(next?.instant?.epochSecond?.toInt() ?: 0)
-            .putInt(next?.offsetAfter?.totalSeconds ?: offset)
-            .array()
-        client.request(Frame(Cmd.SET_TIME, listOf(Tlv(Obj.TIME, data))))
+        client.request(Frame(Cmd.SET_TIME, listOf(timeTlv(zone))))
         log("Watch time set")
     }
 

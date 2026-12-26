@@ -15,6 +15,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
@@ -50,7 +51,7 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
     private var mtu = 23
 
     private val transport = object : Transport {
-        override var onFrame: ((ByteArray) -> Unit)? = null
+        override var onReceive: ((ByteArray) -> Unit)? = null
         override fun send(bytes: ByteArray) {
             val g = gatt ?: throw WatchException("Not connected")
             val c = ch ?: throw WatchException("Not connected")
@@ -64,7 +65,6 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
                 off += chunk
             }
         }
-        override fun close() {}
     }
 
     private val wpp = WppSession(transport, log)
@@ -93,7 +93,7 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
-            if (c.uuid == ch?.uuid) transport.onFrame?.invoke(value)
+            if (c.uuid == ch?.uuid) transport.onReceive?.invoke(value)
         }
     }
 
@@ -114,7 +114,11 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
         val adapter = context.getSystemService(BluetoothManager::class.java).adapter
             ?: throw WatchException("No Bluetooth adapter")
         if (!adapter.isEnabled) throw WatchException("Bluetooth is off")
-        val device = scan(adapter, advKey)
+        connectTo(scan(adapter, advKey))
+    }
+
+    /** Connects to a device found by a scan and enables notifications. */
+    fun connectTo(device: BluetoothDevice) {
         val bonded = device.bondState == BluetoothDevice.BOND_BONDED
         log("Connecting to ${device.address} (${if (bonded) "bonded" else "not bonded"})")
         val g = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
@@ -176,62 +180,30 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
     }
 
     /**
-     * Scans for nearby watches without filtering by identity, for pairing a watch that
-     * has never been associated (its advertise key is unknown). Returns the candidates
-     * with their signal strength, strongest first.
+     * Scans for any nearby watch, for pairing one whose advertise key isn't known. Returns each
+     * watch once with the strongest signal it was seen at, strongest first.
      */
     fun scanForPairing(): List<Pair<BluetoothDevice, Int>> {
         val adapter = context.getSystemService(BluetoothManager::class.java).adapter
             ?: throw WatchException("No Bluetooth adapter")
         if (!adapter.isEnabled) throw WatchException("Bluetooth is off")
-        val found = LinkedBlockingQueue<Pair<BluetoothDevice, Int>>()
+        val found = ConcurrentHashMap<BluetoothDevice, Int>()
+        val failure = LinkedBlockingQueue<Int>()
         val cb = object : ScanCallback() {
-            override fun onScanResult(type: Int, result: ScanResult) {
-                if (result.scanRecord?.getServiceData(FD77) != null) {
-                    found.offer(result.device to result.rssi)
-                }
-            }
+            override fun onScanResult(type: Int, result: ScanResult) { found.merge(result.device, result.rssi, ::maxOf) }
+            override fun onScanFailed(errorCode: Int) { failure.offer(errorCode) }
         }
         val filters = listOf(ScanFilter.Builder().setServiceData(FD77, ByteArray(0)).build())
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         log("Looking for watches to pair…")
         adapter.bluetoothLeScanner.startScan(filters, settings, cb)
         try {
-            Thread.sleep(SCAN_SECONDS * 1000)
+            failure.poll(PAIRING_SCAN_SECONDS, TimeUnit.SECONDS)?.let { throw WatchException("Bluetooth scan failed (error $it)") }
         } finally {
             adapter.bluetoothLeScanner.stopScan(cb)
         }
         return found.toList().sortedByDescending { it.second }
-    }
-
-    /** Connects to a specific device (already discovered), bypassing the identity scan. */
-    fun connectTo(device: BluetoothDevice) {
-        val bonded = device.bondState == BluetoothDevice.BOND_BONDED
-        log("Connecting to ${device.address} (${if (bonded) "bonded" else "not bonded"})")
-        val g = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
-        gatt = g
-        val st = await<Ev.State>("connection", 30000)
-        if (!st.connected) throw WatchException("Connection failed (status ${st.status})")
-
-        if (!g.discoverServices()) throw WatchException("discoverServices failed")
-        await<Ev.Services>("service discovery")
-        val service = g.services.firstOrNull { it.uuid.toString().contains("5749-5448", ignoreCase = true) }
-            ?: throw WatchException("Withings service not found; services: ${g.services.map { it.uuid }}")
-        val index = if (bonded) '4' else '3'
-        val c = service.characteristics.firstOrNull { it.uuid.toString()[7] == index }
-            ?: throw WatchException("Characteristic $index not found; have: ${service.characteristics.map { it.uuid }}")
-        ch = c
-        log("Using ${c.uuid}")
-
-        g.requestMtu(512)
-        mtu = await<Ev.Mtu>("MTU").mtu
-        log("MTU $mtu")
-
-        g.setCharacteristicNotification(c, true)
-        val cccd = c.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
-            ?: throw WatchException("No notification descriptor")
-        g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-        await<Ev.DescWrite>("enabling notifications")
+            .onEach { (device, rssi) -> log("Found ${device.address} at $rssi dBm") }
     }
 
     fun send(frame: Frame) = wpp.send(frame)
@@ -264,8 +236,10 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
 
     companion object {
         const val SCAN_SECONDS = 60L
-        /** RSSI floor for the pairing scan: the watch must be next to the phone. */
-        const val MIN_PAIRING_RSSI = -75
+        /** Every watch in range is wanted, so the pairing scan always takes this long. */
+        const val PAIRING_SCAN_SECONDS = 15L
+        /** Below this signal strength (dBm), a watch found for pairing may be someone else's. */
+        const val WEAK_PAIRING_RSSI = -75
         val FD77: android.os.ParcelUuid = android.os.ParcelUuid.fromString("0000FD77-0000-1000-8000-00805F9B34FB")
     }
 }

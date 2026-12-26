@@ -1,149 +1,111 @@
 package app.scanwatch
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 
-/**
- * Replays the association and authentication scenarios against [MockWatch], the Kotlin
- * twin of tools/mock_scanwatch2.py. Covers the spec 4.3 special cases at the protocol level.
- */
+/** Pairing and login against [MockWatch]. */
 class PairingTest {
+    private var saved: String? = null
 
-    private fun session(watch: MockWatch): WppSession =
-        WppSession(MockTransport(watch)) { }
+    private fun session(watch: MockWatch, chunk: Int = 509) = WppSession(MockTransport(watch, chunk), timeoutMs = 200)
+    private fun pair(watch: MockWatch) = Pairing.associate(session(watch), { saved = it })
 
-    /** 4.1.5 / fresh-pair: INITIAL_CONNECT -> SET_USER -> SET_TIME -> SETUP_FINISHED. */
     @Test
-    fun freshWatchIsAssociated() {
-        val watch = MockWatch(MockWatch.Scenario.FRESH_PAIR)
-        val s = session(watch)
-        val secret = Pairing.associate(s) { }
+    fun resetWatchIsPaired() {
+        val watch = MockWatch()
+        val secret = pair(watch)
 
-        assertEquals(32, secret.length)
-        assertEquals(watch.secret, secret)
-        assertEquals(MockWatch.State.ASSOCIATED, watch.state)
-        assertTrue(watch.setupDone)
-        assertTrue(watch.timeSet != null)
+        assertEquals(listOf(Cmd.INITIAL_CONNECT, Cmd.ASSOCIATION_KEYS_SET, Cmd.SET_TIME, Cmd.SETUP_FINISHED), watch.received)
+        assertTrue(watch.linked)
+        assertEquals(secret, saved)
+        assertEquals(secret, watch.secret)
+        assertEquals(16, watch.time!!.size)
     }
 
-    /** 4.3.6 / already-associated: INITIAL_CONNECT refused -> PairingException.alreadyAssociated. */
+    /** What every sync after pairing depends on: finding the watch, then logging in. */
     @Test
-    fun alreadyAssociatedWatchIsRejected() {
-        val watch = MockWatch(MockWatch.Scenario.ALREADY_ASSOCIATED)
+    fun pairedWatchIsRecognisedAndAcceptsLogin() {
+        val watch = MockWatch()
+        val secret = pair(watch)
+
+        assertTrue(identityMatches(watch.advertisement(), secret.toByteArray()))
+        assertFalse(identityMatches(watch.advertisement(), "another secret".toByteArray()))
         val s = session(watch)
-        try {
-            Pairing.associate(s) { }
-            fail("expected PairingException")
-        } catch (e: PairingException) {
-            assertTrue("should be flagged already-associated", e.alreadyAssociated)
+        s.authenticate(secret)
+        assertEquals(MockWatch.NAME, s.deviceName)
+    }
+
+    @Test
+    fun linkedWatchKeepsTheSavedSecret() {
+        assertThrows(AlreadyLinkedException::class.java) { pair(MockWatch(linked = true)) }
+        assertNull(saved)
+    }
+
+    @Test
+    fun otherRefusalsAreNotReportedAsLinked() {
+        val e = assertThrows(WatchRejectedException::class.java) { pair(MockWatch(refuse = mapOf(Cmd.INITIAL_CONNECT to -1))) }
+        assertEquals(-1L, e.code)
+        assertNull(saved)
+    }
+
+    /** The watch may already be using the new secret when a later step fails, so it must not be lost. */
+    @Test
+    fun secretIsSavedWhenALaterStepFails() {
+        for (cmd in listOf(Cmd.SET_TIME, Cmd.SETUP_FINISHED)) {
+            saved = null
+            val watch = MockWatch(refuse = mapOf(cmd to -2))
+            assertThrows(WatchRejectedException::class.java) { pair(watch) }
+            assertEquals("after $cmd", watch.secret, saved)
         }
     }
 
-    /** 4.3.6 / refuse-pairing: a fresh watch that refuses INITIAL_CONNECT too. */
     @Test
-    fun refusedPairingIsReported() {
-        val watch = MockWatch(MockWatch.Scenario.REFUSE_PAIRING)
-        val s = session(watch)
-        try {
-            Pairing.associate(s) { }
-            fail("expected PairingException")
-        } catch (e: PairingException) {
-            assertTrue(e.alreadyAssociated)
-        }
+    fun silentWatchTimesOut() {
+        val e = assertThrows(WatchException::class.java) { pair(MockWatch(silentOn = setOf(Cmd.INITIAL_CONNECT))) }
+        assertTrue(e.message!!, e.message!!.contains("Timed out"))
     }
 
-    /** 4.3.8 / drop-midway: the watch goes silent -> a clean timeout, not a hang. */
     @Test
-    fun droppedWatchTimesOut() {
-        val watch = MockWatch(MockWatch.Scenario.DROP_MIDWAY)
-        val s = session(watch)
-        try {
-            Pairing.associate(s) { }
-            fail("expected a timeout")
-        } catch (e: WatchException) {
-            assertTrue("timed out, got: ${e.message}", e.message!!.contains("Timed out"))
-        }
+    fun wrongSecretIsReportedWithoutWaitingForATimeout() {
+        val e = assertThrows(WatchException::class.java) { session(MockWatch(linked = true)).authenticate("wrong") }
+        assertTrue(e.message!!, e.message!!.contains("refused the saved secret"))
     }
 
-    /** The secret generated by Pairing is a 32-char alphanumeric string. */
     @Test
-    fun generatedSecretShape() {
-        val s = Pairing.generateSecret()
-        assertEquals(32, s.length)
-        assertTrue(s.all { it.isLetterOrDigit() })
-    }
-
-    /** Two generated secrets differ (SecureRandom). */
-    @Test
-    fun generatedSecretsDiffer() {
-        assertFalse(Pairing.generateSecret() == Pairing.generateSecret())
-    }
-
-    /** 4.3.13 / chunked-frames: a reply split across notifications is reassembled. */
-    @Test
-    fun chunkedRepliesAreReassembled() {
-        val watch = MockWatch(MockWatch.Scenario.ALREADY_ASSOCIATED)
-        val transport = MockTransport(watch)
-        val s = WppSession(transport) { }
-        // Feed the challenge frame in pieces; the assembler must rebuild it.
-        val full = watch.step(Frame(Cmd.PROBE, listOf(
-            Tlv(Obj.APP_PROBE, byteArrayOf(1, 1, 0x0c, 0x13, 0x99.toByte(), 0x4c)),
-            Tlv(2344, byteArrayOf(0x00, 0x25)),
-        )).encode())!!
-        val pieces = listOf(full.copyOfRange(0, 8), full.copyOfRange(8, 16), full.copyOfRange(16, full.size))
-        pieces.forEach { transport.onFrame?.invoke(it) }
-        // The challenge frame should now be decodable from the session's queue.
-        val f = s.nextFrame(Cmd.CHALLENGE, timeoutMs = 2000)
-        assertEquals(Cmd.CHALLENGE, f.cmd)
-        assertTrue(f.has(Obj.PROBE_CHALLENGE))
-    }
-
-    /** 4.3.7 / sync-request-midway: a watch-initiated SYNC_REQUEST is answered, not dropped. */
-    @Test
-    fun watchSyncRequestIsAnswered() {
-        val watch = MockWatch(MockWatch.Scenario.SYNC_REQUEST_MIDWAY)
-        val transport = MockTransport(watch)
-        val s = WppSession(transport) { }
-        // The watch sends a SYNC_REQUEST on channel 1; nextFrame must echo it back.
-        val syncReq = Frame(Cmd.SYNC_REQUEST or (1 shl 14)).encode()
-        transport.onFrame?.invoke(syncReq)
-        // Now ask for a frame; the sync request should be consumed and answered.
-        // The watch only sent a SYNC_REQUEST, so nextFrame(PROBE) will time out,
-        // but the echo must have happened without throwing.
-        try {
-            s.nextFrame(Cmd.PROBE, timeoutMs = 500)
-            fail("expected timeout since no PROBE reply was sent")
-        } catch (e: WatchException) {
-            assertTrue("timed out as expected: ${e.message}", e.message!!.contains("Timed out"))
-        }
-    }
-
-    /** Authentication with the correct secret succeeds against an associated watch. */
-    @Test
-    fun authenticationWithCorrectSecret() {
-        val watch = MockWatch(MockWatch.Scenario.FRESH_PAIR)
-        watch.state = MockWatch.State.ASSOCIATED  // simulate an associated watch
-        val s = session(watch)
+    fun repliesSplitAcrossNotificationsAreReassembled() {
+        val watch = MockWatch(linked = true)
+        val s = session(watch, chunk = 8)
         s.authenticate(watch.secret)
-        assertEquals(watch.deviceNameSafe(), s.deviceName)
+        assertEquals(MockWatch.NAME, s.deviceName)
     }
 
-    /** Authentication with a wrong secret is rejected by the watch. */
     @Test
-    fun authenticationWithWrongSecretFails() {
-        val watch = MockWatch(MockWatch.Scenario.FRESH_PAIR)
-        watch.state = MockWatch.State.ASSOCIATED
-        val s = session(watch)
-        try {
-            s.authenticate("wrong-secret")
-            fail("expected WatchException")
-        } catch (e: WatchException) {
-            assertTrue("rejected, got: ${e.message}", e.message!!.contains("rejected") || e.message!!.contains("Timed out"))
-        }
+    fun syncRequestFromTheWatchIsAnsweredOnce() {
+        val watch = MockWatch()
+        val transport = MockTransport(watch)
+        val s = WppSession(transport, timeoutMs = 200)
+        transport.deliver(Frame(Cmd.SYNC_REQUEST or (1 shl 14)))
+        s.request(Frame(Cmd.INITIAL_CONNECT))
+        assertEquals(1, watch.syncReplies)
+    }
+
+    @Test
+    fun generatedSecrets() {
+        val s = Pairing.generateSecret()
+        assertTrue(s, s.matches(Regex("[A-Za-z0-9]{32}")))
+        assertNotEquals(s, Pairing.generateSecret())
+    }
+
+    @Test
+    fun timeMatchesTheZone() {
+        val b = timeTlv(java.time.ZoneId.of("Africa/Johannesburg")).buf()
+        assertTrue(kotlin.math.abs(u32(b) - System.currentTimeMillis() / 1000) < 5)
+        assertArrayEquals(intArrayOf(7200, 0, 7200), IntArray(3) { b.int })
     }
 }
-
-private fun MockWatch.deviceNameSafe() = MockWatch.DEVICE_NAME

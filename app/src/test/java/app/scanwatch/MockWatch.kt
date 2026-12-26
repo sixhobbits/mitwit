@@ -1,139 +1,101 @@
 package app.scanwatch
 
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 
 /**
- * Watch-side state machine mirroring tools/mock_scanwatch2.py, for unit tests.
+ * The watch's side of pairing and login, as far as it's understood: a simulation for unit
+ * tests, not proof of what a real watch accepts.
  *
- * It implements [MockWatchSide]: feed it a phone frame, get the watch's reply bytes back.
- * Used by [MockTransport] to drive a [WppSession] without any BLE hardware.
+ * [refuse] maps a command to the error code to answer it with; [silentOn] commands get no answer.
  */
 class MockWatch(
-    private val scenario: Scenario = Scenario.FRESH_PAIR,
-    private val seed: Long = 42,
-) : MockWatchSide {
-
-    enum class Scenario { FRESH_PAIR, FRESH_PAIR_THEN_REAUTH, ALREADY_ASSOCIATED, REFUSE_PAIRING, SYNC_REQUEST_MIDWAY, DROP_MIDWAY, CHUNKED_FRAMES }
-    enum class State { FRESH, ASSOCIATED, PAIRING_IN_PROGRESS }
-
-    var state = State.FRESH
+    var linked: Boolean = false,
+    private val refuse: Map<Int, Int> = emptyMap(),
+    private val silentOn: Set<Int> = emptySet(),
+) {
+    /** What login checks against. */
     var secret = "2EM5zNP37QzM00hmP6BFTD92nG15XwNd"
         private set
-    var authenticated = false
+    /** What the watch identifies itself with when advertising. */
+    var advKey = ""
         private set
-    var setupDone = false
+    var time: ByteArray? = null
         private set
-    var timeSet: ByteArray? = null
+    /** Commands received, in order. */
+    val received = ArrayList<Int>()
+    /** Replies the phone sent to sync requests from the watch. */
+    var syncReplies = 0
         private set
-    var alarms = mutableListOf<Pair<Int, Int>>()
-    var alarmEnabled = true
-    var battery = 87
 
-    private val rnd = java.util.Random(seed)
-    private var challengeSent: ByteArray? = null
-    private var dead = scenario == Scenario.DROP_MIDWAY
+    private val challenge = ByteArray(16) { (it * 7).toByte() }
+    private var loggedIn = false
+    private var pairing = false
 
-    init {
-        // Mirror the Python mock: these scenarios start from a known state.
-        if (scenario == Scenario.ALREADY_ASSOCIATED) state = State.ASSOCIATED
-    }
-
-    companion object {
-        const val DEVICE_NAME = "ScanWatch 2"
-        val DEVICE_MAC = byteArrayOf(0x12, 0x34, 0x56, 0x78, 0x9a.toByte(), 0xbc.toByte())
-    }
-
-    override fun step(frame: ByteArray): ByteArray? {
-        if (dead) return null
-        val f = Frame.decode(frame)
-        val d = f.tlvs.associateBy({ it.type }, { it.data })
-
-        if (f.channel == 1 && f.cmd == Cmd.SYNC_REQUEST) return encode(Cmd.SYNC_REQUEST or (1 shl 14), emptyList())
-
+    /** The watch's reply to one phone frame, or null if it doesn't answer. */
+    fun step(f: Frame): Frame? {
+        if (f.channel == 1) {
+            if (f.cmd == Cmd.SYNC_REQUEST) syncReplies++
+            return null
+        }
+        received.add(f.cmd)
+        if (f.cmd in silentOn) return null
+        refuse[f.cmd]?.let { return error(f.cmd, it) }
         return when (f.cmd) {
-            Cmd.PROBE -> onProbe(d)
-            Cmd.CHALLENGE -> onChallenge(d)
-            Cmd.INITIAL_CONNECT -> onInitialConnect()
-            Cmd.SYNC_OK -> encode(Cmd.SYNC_OK, emptyList())
-            Cmd.SET_TIME -> { timeSet = d[Obj.TIME]; encode(Cmd.SET_TIME, emptyList()) }
-            Cmd.BATTERY -> encode(Cmd.BATTERY, listOf(Tlv(Obj.BATTERY_STATUS, byteArrayOf(battery.toByte()))))
-            Cmd.GET_ALARMS -> {
-                val tl = mutableListOf<Tlv>()
-                for ((h, m) in alarms) tl.add(Tlv(Obj.ALARM, byteArrayOf(h.toByte(), m.toByte(), 0, 0, 0, 0, 0)))
-                tl.add(Tlv(Obj.NULL, ByteArray(0)))
-                encode(Cmd.GET_ALARMS, tl)
+            Cmd.PROBE -> Frame(Cmd.CHALLENGE, listOf(Tlv(Obj.PROBE_CHALLENGE, lenPrefixed(MAC) + lenPrefixed(challenge))))
+            Cmd.CHALLENGE -> {
+                val want = MessageDigest.getInstance("SHA1").digest(challenge + MAC + secret.toByteArray())
+                if (!f.first(Obj.PROBE_CHALLENGE_RESPONSE)!!.buf().readLenPrefixed().contentEquals(want)) return error(f.cmd, -1)
+                loggedIn = true
+                Frame(Cmd.PROBE, listOf(Tlv(Obj.PROBE_REPLY, ByteArray(4) + lenPrefixed(NAME.toByteArray()))))
             }
-            Cmd.SET_ALARMS -> { alarms = parseAlarms(f.tlvs); encode(Cmd.SET_ALARMS, emptyList()) }
-            Cmd.SET_ALARM_ENABLED -> { alarmEnabled = d[Obj.ALARM_STATUS]?.firstOrNull()?.toInt() != 0; encode(Cmd.SET_ALARM_ENABLED, emptyList()) }
-            Cmd.SET_USER -> onSetUser(d)
-            Cmd.SETUP_FINISHED -> onSetupFinished()
+            Cmd.INITIAL_CONNECT -> {
+                if (linked && !loggedIn) return error(f.cmd, -5)
+                pairing = !linked
+                Frame(f.cmd)
+            }
+            Cmd.ASSOCIATION_KEYS_SET -> ifPairing(f) {
+                secret = String(f.first(Obj.ACCOUNT_KEY)!!.buf().apply { int }.readLenPrefixed())
+                advKey = String(f.first(Obj.ADV_KEY)!!.buf().readLenPrefixed())
+            }
+            Cmd.SET_TIME -> { time = f.first(Obj.TIME)!!.data; Frame(f.cmd) }
+            Cmd.SETUP_FINISHED -> ifPairing(f) { linked = true; pairing = false }
             else -> null
         }
     }
 
-    private fun onProbe(d: Map<Int, ByteArray>): ByteArray {
-        challengeSent = ByteArray(16).also { rnd.nextBytes(it) }
-        val body = lenPrefixed(DEVICE_MAC) + lenPrefixed(challengeSent!!)
-        return encode(Cmd.CHALLENGE, listOf(Tlv(Obj.PROBE_CHALLENGE, body)))
+    private fun ifPairing(f: Frame, action: () -> Unit): Frame {
+        if (!pairing) return error(f.cmd, -5)
+        action()
+        return Frame(f.cmd)
     }
 
-    private fun onChallenge(d: Map<Int, ByteArray>): ByteArray {
-        val respRaw = d[Obj.PROBE_CHALLENGE_RESPONSE] ?: ByteArray(0)
-        val resp = if (respRaw.isNotEmpty()) respRaw.copyOfRange(1, respRaw.size) else ByteArray(0)
-        if (state == State.FRESH) {
-            state = State.PAIRING_IN_PROGRESS
-        } else {
-            val want = java.security.MessageDigest.getInstance("SHA1")
-                .digest(challengeSent!! + DEVICE_MAC + secret.toByteArray())
-            if (!resp.contentEquals(want)) return error(Cmd.CHALLENGE, -1)
-        }
-        val replyBody = ByteBuffer.allocate(4 + 1 + DEVICE_NAME.length)
-            .putInt(0).put(DEVICE_NAME.length.toByte()).put(DEVICE_NAME.toByteArray()).array()
-        authenticated = true
-        return encode(Cmd.PROBE, listOf(Tlv(Obj.PROBE_REPLY, replyBody)))
-    }
-
-    private fun onInitialConnect(): ByteArray {
-        if (authenticated) return encode(Cmd.INITIAL_CONNECT, emptyList())
-        if (state == State.FRESH) {
-            if (scenario == Scenario.REFUSE_PAIRING) return error(Cmd.INITIAL_CONNECT, -5)
-            state = State.PAIRING_IN_PROGRESS
-            return encode(Cmd.INITIAL_CONNECT, emptyList())
-        }
-        return error(Cmd.INITIAL_CONNECT, -5)
-    }
-
-    private fun onSetUser(d: Map<Int, ByteArray>): ByteArray {
-        d[Obj.USER_SECRET]?.let { secret = String(it.copyOfRange(1, it.size), Charsets.UTF_8) }
-        return encode(Cmd.SET_USER, emptyList())
-    }
-
-    private fun onSetupFinished(): ByteArray {
-        if (state == State.PAIRING_IN_PROGRESS) {
-            state = State.ASSOCIATED
-            setupDone = true
-            return encode(Cmd.SETUP_FINISHED, emptyList())
-        }
-        return error(Cmd.SETUP_FINISHED, -5)
+    /** FD77 service data as the watch would advertise it with its current [advKey]. */
+    fun advertisement(): ByteArray {
+        val salt = byteArrayOf(0xA1.toByte(), 0xB2.toByte())
+        val key = advKey.toByteArray()
+        val d = MessageDigest.getInstance("SHA1").digest(ByteArray(key.size) { (key[it].toInt() xor salt[it % 2].toInt()).toByte() })
+        val hash = ByteArray(2)
+        for (i in d.indices) hash[i % 2] = (hash[i % 2].toInt() xor d[i].toInt()).toByte()
+        return byteArrayOf(1, 2, 0x34) + salt + hash
     }
 
     private fun error(cmd: Int, code: Int) =
-        encode(Cmd.ERROR, listOf(Tlv(Obj.CMD_ERROR, ByteBuffer.allocate(6).putShort(cmd.toShort()).putInt(code).array())))
+        Frame(Cmd.ERROR, listOf(Tlv(Obj.CMD_ERROR, ByteBuffer.allocate(6).putShort(cmd.toShort()).putInt(code).array())))
 
-    private fun parseAlarms(tlvs: List<Tlv>): MutableList<Pair<Int, Int>> {
-        val out = mutableListOf<Pair<Int, Int>>()
-        for (t in tlvs) if (t.type == Obj.ALARM && t.data.size >= 2) out.add(t.data[0].toInt() to t.data[1].toInt())
-        return out
+    companion object {
+        const val NAME = "ScanWatch 2"
+        val MAC = byteArrayOf(0x12, 0x34, 0x56, 0x78, 0x9a.toByte(), 0xbc.toByte())
+    }
+}
+
+/** Connects a [WppSession] to [watch] in memory, delivering replies in pieces of at most [chunk] bytes. */
+class MockTransport(private val watch: MockWatch, private val chunk: Int = 509) : Transport {
+    override var onReceive: ((ByteArray) -> Unit)? = null
+
+    override fun send(bytes: ByteArray) {
+        watch.step(Frame.decode(bytes))?.let { deliver(it) }
     }
 
-    private fun encode(cmd: Int, tlvs: List<Tlv>): ByteArray {
-        val payload = java.io.ByteArrayOutputStream()
-        for (t in tlvs) {
-            payload.write(t.type ushr 8); payload.write(t.type)
-            payload.write(t.data.size ushr 8); payload.write(t.data.size)
-            payload.write(t.data)
-        }
-        val p = payload.toByteArray()
-        return ByteBuffer.allocate(5 + p.size).put(1).putShort(cmd.toShort()).putShort(p.size.toShort()).put(p).array()
-    }
+    fun deliver(frame: Frame) = frame.encode().toList().chunked(chunk).forEach { onReceive?.invoke(it.toByteArray()) }
 }

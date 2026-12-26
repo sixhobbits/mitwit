@@ -339,7 +339,7 @@ class MainActivity : Activity() {
         body.addView(card("Watch secret").apply {
             val secret = watchSecret
             addView(label(
-                if (secret.isEmpty()) "Paste the association secret for your watch. See the README for how to get it from a Bluetooth log."
+                if (secret.isEmpty()) "Pair a watch that has been reset, or paste the secret of one linked to the Withings app (the README explains how to get it from a Bluetooth log)."
                 else "Saved (…${secret.takeLast(4)}). It's used to recognise and log in to your watch.",
                 14f, Pal.SUB,
             ).apply { setPadding(0, 0, 0, dp(12)) })
@@ -615,31 +615,35 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Explains how to reset the watch, which it needs before it accepts a new phone, then scans. */
+    private fun startPairing() {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Reset the watch first")
+            .setMessage(
+                "A watch that's still linked to an account refuses to pair. Resetting it ERASES everything on it that " +
+                    "hasn't been synced yet. If the Withings app still works, sync there first.\n\n" +
+                    "1. In the phone's Bluetooth settings, forget the ScanWatch if it's listed.\n" +
+                    "2. On the watch, hold the button for 5 seconds until a menu appears. Keep holding if an ECG or workout screen shows first.\n" +
+                    "3. Press the button until you see \"Factory Reset\", then hold it for 1 second.\n" +
+                    "4. Press 5 times to confirm. This can't be undone.\n" +
+                    "5. Wait for \"Hello!\". If it doesn't appear, the reset failed: do it again.\n\n" +
+                    "Then hold the watch next to the phone. Pairing is experimental and may not work with your watch.",
+            )
+            .setPositiveButton("It's reset, scan") { _, _ -> scanAndPair() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     /**
-     * Pairs a fresh ScanWatch 2 without the Withings app: scan for nearby watches,
-     * let the user pick one, confirm, then run the association sequence. The generated
-     * secret replaces any saved one and a first sync follows.
+     * Pairs a reset ScanWatch 2 without the Withings app: scan for nearby watches, let the
+     * user pick and confirm one, associate it, then run a first sync.
      */
-    private fun startPairing() = withBluetooth {
+    private fun scanAndPair() = withBluetooth {
         background("Scanning for watches…") {
             val client = WatchClient(this, ::log)
-            val candidates = try {
-                client.scanForPairing()
-            } catch (e: Exception) {
-                log("Scan failed: ${e.message}")
-                return@background
-            }
-            if (candidates.isEmpty()) {
-                log("No watch found nearby. Make sure it's reset and close by, then try again.")
-                return@background
-            }
-            // Filter by proximity: the watch must be next to the phone (spec 4.1.2).
-            val close = candidates.filter { it.second >= WatchClient.MIN_PAIRING_RSSI }
-            if (close.isEmpty()) {
-                log("No watch close enough (all below ${WatchClient.MIN_PAIRING_RSSI} dBm). Move closer and retry.")
-                return@background
-            }
-            main.post { confirmPairing(client, close) }
+            val candidates = client.scanForPairing()
+            if (candidates.isEmpty()) log("No watch found nearby. Make sure it's reset and close by, then try again.")
+            else main.post { if (!isFinishing && !isDestroyed) confirmPairing(client, candidates) }
         }
     }
 
@@ -655,7 +659,9 @@ class MainActivity : Activity() {
                 android.app.AlertDialog.Builder(this)
                     .setTitle("Pair ${device.address}?")
                     .setMessage("Check this is YOUR watch and that it has been reset (unlinked in the Withings app, or factory-reset). " +
-                        "Signal $rssi dBm.")
+                        "Signal $rssi dBm." +
+                        (if (rssi < WatchClient.WEAK_PAIRING_RSSI) " That's weak for a watch next to the phone: it may be someone else's." else "") +
+                        if (watchSecret.isEmpty()) "" else "\n\nThis replaces the saved secret (…${watchSecret.takeLast(4)}). Without a copy of it, MitWit can't sync the watch it belongs to.")
                     .setPositiveButton("Pair") { _, _ -> runPairing(client, device) }
                     .setNegativeButton("Cancel", null)
                     .show()
@@ -664,23 +670,22 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /** Runs the association sequence and, on success, saves the secret and starts a first sync. */
+    /** Associates the watch, then syncs. A secret saved by a pairing that fails partway may still work. */
     private fun runPairing(client: WatchClient, device: BluetoothDevice) {
         background("Pairing…") {
-            try {
+            var saved = false
+            val secret = try {
                 client.connectTo(device)
-                val secret = Pairing.associate(client.wppSession(), ::log)
-                prefs.edit().putString("secret", secret).apply()
-                log("Paired. Secret saved (…${secret.takeLast(4)}).")
-                main.post { startSync() }
-            } catch (e: PairingException) {
-                if (e.alreadyAssociated) log(e.message ?: "Watch is already linked to the Withings app.")
-                else log("Pairing failed: ${e.message}")
+                Pairing.associate(client.wppSession(), { prefs.edit().putString("secret", it).commit(); saved = true }, ::log)
             } catch (e: Exception) {
                 log("Pairing failed: ${e.message}")
+                if (saved) log("If the watch shows \"Hello!\", just pair again. Otherwise try Sync: it may already have the new secret, which is saved.")
+                return@background
             } finally {
                 client.disconnect()
             }
+            log("Starting the first sync…")
+            sync(secret)
         }
     }
 
@@ -792,11 +797,14 @@ class MainActivity : Activity() {
     }
 
     private fun startSync() = withBluetooth {
-        background("Syncing…") {
-            Sync(WatchClient(this, ::log), db, { k, v -> prefs.edit().putString(k, v).apply() }, ::log).run(watchSecret)
-            // Show the alarms just read from the watch, unless there are unsaved edits.
-            main.post { if (!alarmsDirty) alarms = null }
-        }
+        background("Syncing…") { sync(watchSecret) }
+    }
+
+    /** One sync; call from a worker thread. */
+    private fun sync(secret: String) {
+        Sync(WatchClient(this, ::log), db, { k, v -> prefs.edit().putString(k, v).apply() }, ::log).run(secret)
+        // Show the alarms just read from the watch, unless there are unsaved edits.
+        main.post { if (!alarmsDirty) alarms = null }
     }
 
     private fun importFrom(open: () -> java.io.InputStream) = background("Importing…") {
