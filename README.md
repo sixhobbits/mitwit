@@ -103,7 +103,8 @@ per IP is easy to exhaust on shared networks.
 
 A watch that has been unlinked in the Withings app or factory-reset can be paired without
 the Withings app: hold it next to the phone, open the Watch tab, tap "Pair a watch" and
-pick it. MitWit generates a secret, gives it to the watch and runs a first sync.
+pick it. MitWit generates a secret, gives it to the watch and runs a first sync. It then
+offers to align the hands and set your step goal, along with the phone's language and units.
 
 The Bluetooth link isn't encrypted for a watch paired this way: someone nearby with the
 right equipment could capture the secret during pairing, and your health data during every

@@ -135,10 +135,12 @@ class MainActivity : Activity() {
         render()
 
         // adb hooks: `--es secret <s>` saves the watch secret, `--ez sync true` starts a sync,
-        // `--ez settime true` sets the watch clock, `--es import <path>` imports an export zip.
+        // `--ez settime true` sets the watch clock, `--es import <path>` imports an export zip,
+        // `--ez setup true` shows the setup pages that follow pairing.
         intent.getStringExtra("secret")?.let { prefs.edit().putString("secret", it).commit() }
         if (intent.getBooleanExtra("sync", false)) startSync()
         if (intent.getBooleanExtra("settime", false)) setWatchTime()
+        if (intent.getBooleanExtra("setup", false)) showSetup(SetupStep.HANDS)
         intent.getStringExtra("import")?.let { path -> importFrom { File(path).inputStream() } }
         if (intent.getBooleanExtra("dumpruns", false)) dumpRuns()
         mapHook(intent)
@@ -254,7 +256,11 @@ class MainActivity : Activity() {
         maps.clear()
         body.removeAllViews()
         mapTick = null
-        if (tab == Tab.WATCH) return if (settingsOpen) renderSettings() else renderWatch()
+        if (tab == Tab.WATCH) return when {
+            setupStep != null -> renderSetup()
+            settingsOpen -> renderSettings()
+            else -> renderWatch()
+        }
         if (tab == Tab.RUNS) {
             val run = openRunId?.let(db::run)
             return if (run != null) runScreen.detail(run, body) else runScreen.list(body)
@@ -402,6 +408,51 @@ class MainActivity : Activity() {
         })
     }
 
+    // ---- Setup after pairing ----
+
+    private enum class SetupStep { HANDS, GOAL }
+
+    /** The setup page to show on the Watch tab, null when there's none. Saved, so closing the app doesn't lose it. */
+    private var setupStep: SetupStep?
+        get() = prefs.getString("setup", null)?.let { s -> SetupStep.entries.firstOrNull { it.name == s } }
+        set(step) = prefs.edit().putString("setup", step?.name).apply()
+
+    private fun showSetup(step: SetupStep?) {
+        setupStep = step
+        tab = Tab.WATCH
+        openSettings(false)
+    }
+
+    /** Two pages, each of which can be skipped: everything here is also under ⚙. */
+    private fun renderSetup() {
+        val step = setupStep ?: return
+        body.addView(label("Set up your watch · ${step.ordinal + 1}/${SetupStep.entries.size}", 20f, Pal.TEXT, BOLD).apply {
+            setPadding(dp(4), dp(6), 0, dp(12))
+        })
+        when (step) {
+            SetupStep.HANDS -> body.addView(card("Hands").apply {
+                addView(label("Check that the hands are aligned, so the watch shows the right time. They will turn to 12, " +
+                    "and you can correct them with the crown if they're off.", 15f, Pal.TEXT).apply { setPadding(0, 0, 0, dp(16)) })
+                addView(button(busy ?: "Align hands", busy == null) { startAligning { showSetup(SetupStep.GOAL) } })
+                addView(skip("Skip") { showSetup(SetupStep.GOAL) })
+            })
+            SetupStep.GOAL -> body.addView(card("Daily step goal").apply {
+                val o = options ?: savedOptions()
+                addGoal(o)
+                addView(label("This also sets the watch to ${java.util.Locale.forLanguageTag(o.language).getDisplayLanguage(java.util.Locale.ENGLISH)}, " +
+                    "${if (o.metric) "kilometres" else "miles"} and a ${if (o.clock24) "24" else "12"}-hour clock. " +
+                    "You can change all of it later with ⚙ on the Watch tab.", 14f, Pal.SUB).apply { setPadding(0, 0, 0, dp(16)) })
+                addView(button(busy ?: "Save to watch", busy == null) { saveOptions(o) { showSetup(null) } })
+                addView(skip("Skip") { showSetup(null) })
+            })
+        }
+        renderLog()
+    }
+
+    private fun skip(s: String, go: () -> Unit) = button(s, busy == null, primary = false, go = go).apply {
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+    }
+
     // ---- Watch settings page ----
 
     private fun openSettings(open: Boolean) {
@@ -415,9 +466,22 @@ class MainActivity : Activity() {
     internal fun savedOptions(): WatchOptions = prefs.getString("options", null)?.let(WatchOptions::fromJson)
         ?: WatchOptions.fromPhone(java.util.Locale.getDefault(), DateFormat.is24HourFormat(this))
 
+    private fun edit(new: WatchOptions) {
+        if (busy == null) { options = new; render() }
+    }
+
+    /** The step goal between − and + buttons. */
+    private fun LinearLayout.addGoal(o: WatchOptions) = addView(hrow().apply {
+        fun step(by: Int) = edit(o.copy(stepGoal = (o.stepGoal + by).coerceIn(WatchOptions.GOALS)))
+        addView(button("−", busy == null, primary = false) { step(-500) }.apply { contentDescription = "Lower the goal" },
+            LinearLayout.LayoutParams(dp(56), -2))
+        addView(label(o.stepGoal.grouped(), 22f, Pal.TEXT, BOLD).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(button("+", busy == null, primary = false) { step(500) }.apply { contentDescription = "Raise the goal" },
+            LinearLayout.LayoutParams(dp(56), -2))
+    }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
+
     private fun renderSettings() {
         val o = options ?: savedOptions()
-        fun edit(new: WatchOptions) { if (busy == null) { options = new; render() } }
         fun LinearLayout.choice(title: String, names: List<String>, selected: Int, pick: (Int) -> Unit) {
             addView(label(title, 14f, Pal.SUB).apply { setPadding(0, dp(6), 0, dp(6)) })
             addView(segmented(names, selected, pick), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
@@ -433,14 +497,7 @@ class MainActivity : Activity() {
             choice("Distance", listOf("km", "miles"), if (o.metric) 0 else 1) { edit(o.copy(metric = it == 0)) }
             choice("Clock", listOf("24 h", "12 h"), if (o.clock24) 0 else 1) { edit(o.copy(clock24 = it == 0)) }
             addView(label("Daily step goal", 14f, Pal.SUB).apply { setPadding(0, dp(6), 0, dp(6)) })
-            addView(hrow().apply {
-                fun step(by: Int) = edit(o.copy(stepGoal = (o.stepGoal + by).coerceIn(WatchOptions.GOALS)))
-                addView(button("−", busy == null, primary = false) { step(-500) }.apply { contentDescription = "Lower the goal" },
-                    LinearLayout.LayoutParams(dp(56), -2))
-                addView(label(o.stepGoal.grouped(), 22f, Pal.TEXT, BOLD).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(button("+", busy == null, primary = false) { step(500) }.apply { contentDescription = "Raise the goal" },
-                    LinearLayout.LayoutParams(dp(56), -2))
-            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
+            addGoal(o)
             addView(button(busy ?: "Save to watch", busy == null) { saveOptions(o) })
         })
         body.addView(card("Time").apply {
@@ -454,8 +511,8 @@ class MainActivity : Activity() {
         renderLog()
     }
 
-    /** Aligns the hands with the watch connected throughout, then sets the time so they show it. */
-    private fun startAligning() = withWatch {
+    /** Aligns the hands with the watch connected throughout, then sets the time so they show it. Runs [onDone] unless cancelled. */
+    private fun startAligning(onDone: () -> Unit = {}) = withWatch {
         val answers = LinkedBlockingQueue<HandAnswer>()
         handAnswers = answers
         background("Connecting…") {
@@ -465,6 +522,7 @@ class MainActivity : Activity() {
                 val done = alignHands(client.wppSession()) { step -> askAboutHands(step, answers) }
                 WatchSettings(client, ::log).setTime()
                 log(if (done) "Hands aligned" else "Hand alignment cancelled")
+                if (done) main.post(onDone)
             }
         }
     }
@@ -496,14 +554,15 @@ class MainActivity : Activity() {
         return answer
     }
 
-    private fun saveOptions(wanted: WatchOptions) = withWatch {
+    /** Sends [wanted] to the watch. Runs [onDone] if it accepted everything. */
+    private fun saveOptions(wanted: WatchOptions, onDone: () -> Unit = {}) = withWatch {
         background("Saving settings…") {
             val client = WatchClient(this, ::log)
             val refused = client.session(watchSecret) { WatchSettings(client, ::log).writeOptions(wanted) }
             if (refused.isEmpty()) {
                 prefs.edit().putString("options", wanted.toJson()).apply()
                 log("Settings saved")
-                main.post { options = null }
+                main.post { options = null; onDone() }
             } else log("Not saved: the watch refused the ${refused.joinToString(" and the ")}")
         }
     }
@@ -791,7 +850,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /** Associates the watch, then syncs. A secret saved by a pairing that fails partway may still work. */
+    /** Associates the watch, syncs, then opens the setup pages. A secret saved by a pairing that fails partway may still work. */
     private fun runPairing(client: WatchClient, device: BluetoothDevice) {
         background("Pairing…") {
             var saved = false
@@ -806,7 +865,7 @@ class MainActivity : Activity() {
                 client.disconnect()
             }
             log("Starting the first sync…")
-            sync(secret)
+            try { sync(secret) } finally { main.post { showSetup(SetupStep.HANDS) } }
         }
     }
 
