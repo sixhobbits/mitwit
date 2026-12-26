@@ -77,6 +77,8 @@ class MainActivity : Activity() {
     private var alarmsDirty = false
     /** The watch settings page, opened from the Watch tab. */
     private var settingsOpen = false
+    /** Whether the field to enter a watch secret by hand is unfolded. */
+    private var secretOpen = false
     /** Watch settings being edited; null shows the saved ones. */
     private var options: WatchOptions? = null
     /** Where the hand alignment running on a worker thread waits for the user's answers. */
@@ -89,6 +91,8 @@ class MainActivity : Activity() {
         // Data from version 0.1 (JSON files) is re-read from the watch on the next sync.
         File(filesDir, "data").deleteRecursively()
 
+        // Without a watch or any data there's nothing to show yet but how to connect one.
+        if (watchSecret.isEmpty() && db.count("motion").first == 0L) tab = Tab.WATCH
         intent.getStringExtra("tab")?.let { t -> tab = Tab.valueOf(t.uppercase()) }
         val range = intent.getStringExtra("range")?.let { Range.valueOf(it.uppercase()) } ?: Range.DAY
         val date = intent.getStringExtra("date")?.let(LocalDate::parse) ?: LocalDate.now()
@@ -250,7 +254,7 @@ class MainActivity : Activity() {
     private fun render() {
         renderNav()
         todayPill.visibility = if (tab != Tab.WATCH && tab != Tab.RUNS && !period.containsToday) View.VISIBLE else View.GONE
-        syncPill.text = busy ?: "Sync"
+        syncPill.text = busy ?: if (watchSecret.isEmpty()) "Pair a watch" else "Sync"
         syncPill.alpha = if (busy != null) 0.6f else 1f
         maps.forEach { it.destroyAll() }
         maps.clear()
@@ -337,48 +341,10 @@ class MainActivity : Activity() {
     // ---- Watch tab: sync, import, stored data ----
 
     private fun renderWatch() {
-        val last = prefs.getString("lastSync", null)?.toLongOrNull()
-        val battery = prefs.getString("battery", null)
-        body.addView(card().apply {
-            addView(label("ScanWatch 2", 20f, Pal.TEXT, BOLD))
-            addView(label(buildList {
-                add(if (last != null) "Last sync ${fmtTime(last)}" else "Never synced")
-                if (battery != null) add("Battery $battery%")
-            }.joinToString(" · "), 14f, Pal.SUB).apply { setPadding(0, dp(2), 0, dp(14)) })
-            addView(hrow().apply {
-                addView(button(busy ?: "Sync now", busy == null) { startSync() },
-                    LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
-                addView(button("⚙", true, primary = false) { openSettings(true) }.apply { contentDescription = "Watch settings" },
-                    LinearLayout.LayoutParams(dp(56), -2))
-            })
-        })
-        renderAlarms()
-        body.addView(card("Watch secret").apply {
-            val secret = watchSecret
-            addView(label(
-                if (secret.isEmpty()) "Pair a watch that has been reset, or paste the secret of one linked to the Withings app (the README explains how to get it from a Bluetooth log)."
-                else "Saved (…${secret.takeLast(4)}). It's used to recognise and log in to your watch.",
-                14f, Pal.SUB,
-            ).apply { setPadding(0, 0, 0, dp(12)) })
-            val input = EditText(context).apply {
-                hint = "Secret"
-                setTextColor(Pal.TEXT)
-                setHintTextColor(Pal.SUB)
-                isSingleLine = true
-                background = rounded(Pal.CHIP, dpf(12))
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-            }
-            addView(input, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
-            addView(hrow().apply {
-                addView(button("Save secret", busy == null) {
-                    prefs.edit().putString("secret", input.text.toString().trim()).apply()
-                    render()
-                }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
-                addView(button("Pair a watch", busy == null, primary = false) { startPairing() },
-                    LinearLayout.LayoutParams(0, -2, 1f))
-            })
-        })
+        if (watchSecret.isEmpty()) renderWelcome() else {
+            renderWatchCard()
+            renderAlarms()
+        }
         body.addView(card("Import Withings data").apply {
             addView(label("Pick the data_….zip export from Withings (Settings → Download my data). Re-importing is safe.", 14f, Pal.SUB)
                 .apply { setPadding(0, 0, 0, dp(12)) })
@@ -400,6 +366,66 @@ class MainActivity : Activity() {
                 .apply { setPadding(0, dp(10), 0, 0) })
         })
         renderUpdateCard()
+    }
+
+    /** Shown until a watch is set up. Pairing comes first; entering a secret is for those who already have one. */
+    private fun renderWelcome() = body.addView(card().apply {
+        addView(label("Connect your ScanWatch", 20f, Pal.TEXT, BOLD))
+        addView(label("See your steps, sleep and heart rate without the Withings app.", 15f, Pal.TEXT)
+            .apply { setPadding(0, dp(4), 0, dp(16)) })
+        addView(button(busy ?: "Pair a watch", busy == null) { startPairing() })
+        addView(label("Needs a factory reset of the watch.", 13f, Pal.SUB).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(8))
+        })
+        addSecretField("I already have its secret", "This is for a watch linked to the Withings app: no reset needed. The README explains how to get its secret from a Bluetooth log.")
+    })
+
+    /** A discreet line that unfolds into a field to enter the secret of a watch. */
+    private fun LinearLayout.addSecretField(title: String, help: String) {
+        addView(label("$title  ${if (secretOpen) "▾" else "›"}", 14f, Pal.SUB, MEDIUM).apply {
+            setPadding(0, dp(10), 0, dp(10))
+            setOnClickListener { if (busy == null) { secretOpen = !secretOpen; render() } }
+        })
+        if (!secretOpen) return
+        addView(label(help, 14f, Pal.SUB).apply { setPadding(0, 0, 0, dp(12)) })
+        val input = EditText(context).apply {
+            hint = "Secret"
+            setTextColor(Pal.TEXT)
+            setHintTextColor(Pal.SUB)
+            isSingleLine = true
+            background = rounded(Pal.CHIP, dpf(12))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        addView(input, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        addView(button("Save and sync", busy == null, primary = false) { saveSecret(input.text.toString().trim()) })
+    }
+
+    /** Saves a secret entered by hand, then syncs, which shows whether it's right. */
+    private fun saveSecret(secret: String) {
+        if (secret.isEmpty()) return
+        prefs.edit().putString("secret", secret).commit()
+        openSettings(false)
+        startSync()
+    }
+
+    private fun renderWatchCard() {
+        val last = prefs.getString("lastSync", null)?.toLongOrNull()
+        val battery = prefs.getString("battery", null)
+        body.addView(card().apply {
+            addView(label("ScanWatch 2", 20f, Pal.TEXT, BOLD))
+            addView(label(buildList {
+                add(if (last != null) "Last sync ${fmtTime(last)}" else "Never synced")
+                if (battery != null) add("Battery $battery%")
+            }.joinToString(" · "), 14f, Pal.SUB).apply { setPadding(0, dp(2), 0, dp(14)) })
+            addView(hrow().apply {
+                addView(button(busy ?: "Sync now", busy == null) { startSync() },
+                    LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
+                addView(button("⚙", true, primary = false) { openSettings(true) }.apply { contentDescription = "Watch settings" },
+                    LinearLayout.LayoutParams(dp(56), -2))
+            })
+        })
     }
 
     private fun renderLog() {
@@ -457,6 +483,7 @@ class MainActivity : Activity() {
 
     private fun openSettings(open: Boolean) {
         settingsOpen = open
+        secretOpen = false
         options = null
         render()
         scroll.scrollTo(0, 0)
@@ -507,6 +534,14 @@ class MainActivity : Activity() {
                     LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
                 addView(button("Set time now", busy == null, primary = false) { setWatchTime() }, LinearLayout.LayoutParams(0, -2, 1f))
             })
+        })
+        body.addView(card("Watch secret").apply {
+            addView(label("Saved (…${watchSecret.takeLast(4)}). It's used to recognise and log in to your watch.", 14f, Pal.SUB)
+                .apply { setPadding(0, 0, 0, dp(12)) })
+            addView(button("Replace watch", busy == null, primary = false) { startPairing() })
+            addView(label("Your history stays in the app. MitWit will no longer be able to sync the current watch.", 13f, Pal.SUB)
+                .apply { setPadding(0, dp(8), 0, dp(8)) })
+            addSecretField("Enter another secret", "This replaces the saved one. Without a copy of it, MitWit can't sync the watch it belongs to.")
         })
         renderLog()
     }
@@ -852,6 +887,7 @@ class MainActivity : Activity() {
 
     /** Associates the watch, syncs, then opens the setup pages. A secret saved by a pairing that fails partway may still work. */
     private fun runPairing(client: WatchClient, device: BluetoothDevice) {
+        openSettings(false) // The Watch tab shows how it goes.
         background("Pairing…") {
             var saved = false
             val secret = try {
@@ -859,7 +895,7 @@ class MainActivity : Activity() {
                 Pairing.associate(client.wppSession(), { prefs.edit().putString("secret", it).commit(); saved = true }, ::log)
             } catch (e: Exception) {
                 log("Pairing failed: ${e.message}")
-                if (saved) log("If the watch shows \"Hello!\", just pair again. Otherwise try Sync: it may already have the new secret, which is saved.")
+                if (saved) log("If the watch shows \"Hello!\", pair it again with \"Replace watch\" under ⚙. Otherwise try Sync: it may already have the new secret, which is saved.")
                 return@background
             } finally {
                 client.disconnect()
@@ -980,25 +1016,16 @@ class MainActivity : Activity() {
         background("Syncing…") { sync(watchSecret) }
     }
 
-    /** Runs [action] once Bluetooth is ready, or offers to pair if no watch is set up yet. */
+    /** Runs [action] once Bluetooth is ready, or shows how to connect a watch if none is set up yet. */
     private fun withWatch(action: () -> Unit) {
         if (busy != null) return
-        if (watchSecret.isEmpty()) askToPair() else withBluetooth(action)
+        if (watchSecret.isEmpty()) showWelcome() else withBluetooth(action)
     }
 
-    /** Syncing needs a paired watch or its secret. Both are set up on the Watch tab, which also shows how pairing goes. */
-    private fun askToPair() {
-        fun openWatchTab() { tab = Tab.WATCH; openSettings(false) }
-        android.app.AlertDialog.Builder(this)
-            .setTitle("No watch paired yet")
-            .setMessage(
-                "Pair your watch with MitWit to sync it. That needs a factory reset of the watch.\n\n" +
-                    "If it's linked to the Withings app and you have its secret, enter that on the Watch tab instead: no reset needed.",
-            )
-            .setPositiveButton("Pair a watch") { _, _ -> openWatchTab(); startPairing() }
-            .setNeutralButton("Enter secret") { _, _ -> openWatchTab() }
-            .setNegativeButton("Cancel", null)
-            .show()
+    /** The Watch tab, which without a watch starts with how to connect one. */
+    private fun showWelcome() {
+        tab = Tab.WATCH
+        openSettings(false)
     }
 
     /**

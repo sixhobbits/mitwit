@@ -9,7 +9,7 @@ the latest release. It never
 deletes data on the watch, so the official Withings app keeps working alongside it if you
 still use it. The only things it changes on the watch are the clock and what you set yourself
 (alarms, language, units, step goal), unless
-you pair a reset watch with it (see Pairing), which also gives the watch new keys.
+you pair a reset watch with it (see Connecting your watch), which also gives the watch new keys.
 
 Not affiliated with or endorsed by Withings.
 
@@ -99,22 +99,31 @@ Releases must be tagged `vX.Y` with the APK attached as `mitwit-X.Y.apk`, and
 `releases/latest` redirect rather than the GitHub API, whose limit of 60 requests an hour
 per IP is easy to exhaust on shared networks.
 
-## Pairing a reset watch
+## Connecting your watch
 
-A watch that has been unlinked in the Withings app or factory-reset can be paired without
-the Withings app: hold it next to the phone, open the Watch tab, tap "Pair a watch" and
-pick it. MitWit generates a secret, gives it to the watch and runs a first sync. It then
-offers to align the hands and set your step goal, along with the phone's language and units.
+Until a watch is set up, the button at the top right reads "Pair a watch" and opens the Watch
+tab, which offers two ways:
+
+- **Pair a watch**: for any watch, without the Withings app, but it needs a factory reset.
+- **I already have its secret**: for a watch linked to the Withings app, without a reset.
+
+You can also use the app without a watch, to browse an imported Withings export or record runs.
+
+MitWit handles one watch at a time. "Replace watch" under ⚙ on the Watch tab pairs another
+one: your history stays, the new watch's data is added to it, and the previous watch can no
+longer be synced unless you kept a copy of its secret.
+
+### Pairing a reset watch
+
+Tap "Pair a watch", follow the steps to reset it, hold it next to the phone and pick it.
+MitWit generates a secret, gives it to the watch and runs a first sync. It then offers to
+align the hands and set your step goal, along with the phone's language and units.
 
 The Bluetooth link isn't encrypted for a watch paired this way: someone nearby with the
 right equipment could capture the secret during pairing, and your health data during every
 sync.
 
-This replaces the saved secret.
-
-To keep using a watch that's linked to the Withings app, get its secret instead:
-
-## If you don't want to factory-reset: Get your former watch secret
+### Using the secret of a watch linked to the Withings app
 
 The watch only talks to a phone that knows the secret the Withings app set when you paired
 it. The Withings app sends it to the watch in plain text on every sync, so you can read it
@@ -132,7 +141,8 @@ from Android's Bluetooth log:
    ```
 
    It prints `AccountKey: account_id=… klSecret='…'`.
-5. In MitWit, open the Watch tab, paste the klSecret and save. Turn the snoop log off again.
+5. In MitWit, open the Watch tab, tap "I already have its secret", paste the klSecret and tap
+   "Save and sync". Turn the snoop log off again.
 
 The secret changes if you remove and re-add the watch in the Withings app.
 
