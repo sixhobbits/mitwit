@@ -7,7 +7,8 @@ Nothing it reads or records ever leaves the phone. Its only network access is do
 an offline map you pick (see Runs) and, when you tap "Check for updates", asking GitHub for
 the latest release. It never
 deletes data on the watch, so the official Withings app keeps working alongside it if you
-still use it. The only things it changes on the watch are the clock and the alarms, unless
+still use it. The only things it changes on the watch are the clock and what you set yourself
+(alarms, language, units, step goal), unless
 you pair a reset watch with it (see Pairing), which also gives the watch new keys.
 
 Not affiliated with or endorsed by Withings.
@@ -66,7 +67,11 @@ the app is closed.
 ## What it controls
 
 - Clock: every sync sets the watch to the phone's time and time zone (including the next
-  daylight-saving change); "Set time" on the Watch tab does only that.
+  daylight-saving change); "Set time now" in the watch settings does only that.
+- Language, distance unit, 12/24-hour clock and daily step goal: under ⚙ on the Watch tab.
+  They start from the phone's settings and are only sent when you tap "Save to watch".
+- Hands: "Align hands" in the same place turns them to 12 and, if they're off, lets you
+  correct each one with the crown.
 - Alarms: each sync reads the alarms from the watch. On the Watch tab you can add, remove,
   turn on or off, retime and set the repeat days of alarms, then "Save to watch". Saving
   replaces the watch's whole alarm list, so the app only lets you edit after it has read
@@ -155,7 +160,7 @@ keyPassword=…
 - `Wpp.kt`: the Withings framing (`01 | cmd | len | [type | len | data]*`);
   `WppSession.kt`: requests, replies and login on top of it.
 - `Pairing.kt`: pairs a reset watch (cmds 273, 308, 1281, 275).
-- `Settings.kt`: set time (cmd 1281), read alarms (326), write alarms (325) and the
+- `Settings.kt`: set time (cmd 1281), language (282), units (274), step goal (1290), align the hands (286, 284, 287), read alarms (326), write alarms (325) and the
   overall alarm switch (2331); formats follow Gadgetbridge's Withings support.
 - `Sync.kt`: sets the time, reads alarms, battery, activity/sleep, heart rate, SpO2, temperature, HRV and
   respiratory-rate time series since the last sync.

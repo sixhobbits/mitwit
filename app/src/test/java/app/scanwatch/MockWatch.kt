@@ -24,6 +24,8 @@ class MockWatch(
         private set
     /** Commands received, in order. */
     val received = ArrayList<Int>()
+    /** Hand and movement of each move command. */
+    val handMoves = ArrayList<Pair<Int, Int>>()
     /** Replies the phone sent to sync requests from the watch. */
     var syncReplies = 0
         private set
@@ -60,6 +62,8 @@ class MockWatch(
             }
             Cmd.SET_TIME -> { time = f.first(Obj.TIME)!!.data; Frame(f.cmd) }
             Cmd.SETUP_FINISHED -> ifPairing(f) { linked = true; pairing = false }
+            Cmd.START_HANDS, Cmd.STOP_HANDS -> Frame(f.cmd)
+            Cmd.MOVE_HAND -> { handMoves.add(f.first(Obj.MOVE_HAND)!!.buf().let { u8(it) to it.short.toInt() }); null }
             else -> null
         }
     }
