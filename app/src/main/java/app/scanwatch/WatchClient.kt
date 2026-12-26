@@ -18,6 +18,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 open class WatchException(msg: String) : Exception(msg)
 
@@ -223,18 +224,34 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
     /** Connects and authenticates, runs [block], then ends the session with SYNC_OK and disconnects. */
     fun <T> session(secret: String, block: () -> T): T {
         if (secret.isEmpty()) throw WatchException("Enter your watch secret on the Watch tab first")
-        connect(secret)
+        return exclusive {
+            try {
+                connect(secret)
+                authenticate(secret)
+                val result = block()
+                request(Frame(Cmd.SYNC_OK))
+                result
+            } finally {
+                disconnect()
+            }
+        }
+    }
+
+    /** Runs [block] once nothing else in the app is using the watch: the daily [SyncJob] may be when the user acts. */
+    fun <T> exclusive(block: () -> T): T {
+        if (!inUse.tryLock()) {
+            log("Waiting for another sync…")
+            inUse.lockInterruptibly()
+        }
         try {
-            authenticate(secret)
-            val result = block()
-            request(Frame(Cmd.SYNC_OK))
-            return result
+            return block()
         } finally {
-            disconnect()
+            inUse.unlock()
         }
     }
 
     companion object {
+        private val inUse = ReentrantLock()
         const val SCAN_SECONDS = 60L
         /** Every watch in range is wanted, so the pairing scan always takes this long. */
         const val PAIRING_SCAN_SECONDS = 15L

@@ -61,8 +61,8 @@ only accrues after moving 4 m, and slower than 0.8 m/s counts as paused.
 ## Syncing
 
 Opening the app syncs with the watch if the last sync is more than an hour old, Bluetooth is
-on and the watch's secret is saved. The Sync button does it at any time. Nothing syncs while
-the app is closed.
+on and the watch's secret is saved. The Sync button does it at any time.
+Also syncs daily when closed.
 
 ## What it controls
 
@@ -175,6 +175,7 @@ keyPassword=…
   overall alarm switch (2331); formats follow Gadgetbridge's Withings support.
 - `Sync.kt`: sets the time, reads alarms, battery, activity/sleep, heart rate, SpO2, temperature, HRV and
   respiratory-rate time series since the last sync.
+- `SyncJob.kt`: the daily sync.
 - `RunService.kt`, `RunStats.kt`, `RunScreen.kt`, `RouteMap.kt`: run recording, filtering
   and stats, the Runs tab, and the offline map.
 - `MapService.kt`: map search and download.

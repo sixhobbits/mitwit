@@ -75,6 +75,8 @@ class MainActivity : Activity() {
     /** Alarms being edited; null means reload from what the last sync read off the watch. */
     private var alarms: MutableList<Alarm>? = null
     private var alarmsDirty = false
+    /** The last sync when the screen was drawn. */
+    private var shownSync: String? = null
     /** The watch settings page, opened from the Watch tab. */
     private var settingsOpen = false
     /** Whether the field to enter a watch secret by hand is unfolded. */
@@ -137,6 +139,7 @@ class MainActivity : Activity() {
         RunService.onChange = { if (tab == Tab.RUNS) render() }
         MapService.onChange = { if (tab == Tab.WATCH) render() }
         render()
+        if (watchSecret.isNotEmpty()) SyncJob.schedule(this)
 
         // adb hooks: `--es secret <s>` saves the watch secret, `--ez sync true` starts a sync,
         // `--ez settime true` sets the watch clock, `--es import <path>` imports an export zip,
@@ -192,6 +195,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         main.post(ticker)
+        val synced = prefs.getString("lastSync", null)
+        if (synced != shownSync) {
+            // A background sync brought new data since this screen was drawn.
+            if (!alarmsDirty) alarms = null
+            render()
+        }
         autoSync()
     }
 
@@ -252,6 +261,7 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        shownSync = prefs.getString("lastSync", null)
         renderNav()
         todayPill.visibility = if (tab != Tab.WATCH && tab != Tab.RUNS && !period.containsToday) View.VISIBLE else View.GONE
         syncPill.text = busy ?: if (watchSecret.isEmpty()) "Pair a watch" else "Sync"
@@ -891,8 +901,10 @@ class MainActivity : Activity() {
         background("Pairing…") {
             var saved = false
             val secret = try {
-                client.connectTo(device)
-                Pairing.associate(client.wppSession(), { prefs.edit().putString("secret", it).commit(); saved = true }, ::log)
+                client.exclusive {
+                    client.connectTo(device)
+                    Pairing.associate(client.wppSession(), { prefs.edit().putString("secret", it).commit(); saved = true }, ::log)
+                }
             } catch (e: Exception) {
                 log("Pairing failed: ${e.message}")
                 if (saved) log("If the watch shows \"Hello!\", pair it again with \"Replace watch\" under ⚙. Otherwise try Sync: it may already have the new secret, which is saved.")
@@ -1046,6 +1058,7 @@ class MainActivity : Activity() {
     /** One sync; call from a worker thread. */
     private fun sync(secret: String) {
         lastSyncTry = System.currentTimeMillis() / 1000
+        SyncJob.schedule(this)
         Sync(WatchClient(this, ::log), db, { k, v -> prefs.edit().putString(k, v).apply() }, ::log).run(secret)
         // Show the alarms just read from the watch, unless there are unsaved edits.
         main.post { if (!alarmsDirty) alarms = null }
