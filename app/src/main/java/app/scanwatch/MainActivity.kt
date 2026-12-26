@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.bluetooth.BluetoothDevice
 import android.text.format.DateFormat
 import android.view.View
 import android.widget.EditText
@@ -352,9 +353,13 @@ class MainActivity : Activity() {
                 inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             }
             addView(input, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
-            addView(button("Save secret", true) {
-                prefs.edit().putString("secret", input.text.toString().trim()).apply()
-                render()
+            addView(hrow().apply {
+                addView(button("Save secret", busy == null) {
+                    prefs.edit().putString("secret", input.text.toString().trim()).apply()
+                    render()
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
+                addView(button("Pair a watch", busy == null, primary = false) { startPairing() },
+                    LinearLayout.LayoutParams(0, -2, 1f))
             })
         })
         body.addView(card("Import Withings data").apply {
@@ -607,6 +612,75 @@ class MainActivity : Activity() {
         background("Setting time…") {
             val client = WatchClient(this, ::log)
             client.session(watchSecret) { WatchSettings(client, ::log).setTime() }
+        }
+    }
+
+    /**
+     * Pairs a fresh ScanWatch 2 without the Withings app: scan for nearby watches,
+     * let the user pick one, confirm, then run the association sequence. The generated
+     * secret replaces any saved one and a first sync follows.
+     */
+    private fun startPairing() = withBluetooth {
+        background("Scanning for watches…") {
+            val client = WatchClient(this, ::log)
+            val candidates = try {
+                client.scanForPairing()
+            } catch (e: Exception) {
+                log("Scan failed: ${e.message}")
+                return@background
+            }
+            if (candidates.isEmpty()) {
+                log("No watch found nearby. Make sure it's reset and close by, then try again.")
+                return@background
+            }
+            // Filter by proximity: the watch must be next to the phone (spec 4.1.2).
+            val close = candidates.filter { it.second >= WatchClient.MIN_PAIRING_RSSI }
+            if (close.isEmpty()) {
+                log("No watch close enough (all below ${WatchClient.MIN_PAIRING_RSSI} dBm). Move closer and retry.")
+                return@background
+            }
+            main.post { confirmPairing(client, close) }
+        }
+    }
+
+    /** Shows the candidate list, then a confirmation dialog, then runs the association. */
+    private fun confirmPairing(client: WatchClient, candidates: List<Pair<BluetoothDevice, Int>>) {
+        val names = candidates.map { (d, rssi) ->
+            "${d.address}  ${rssi} dBm${d.name?.let { "  $it" } ?: ""}"
+        }.toTypedArray()
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Choose your watch")
+            .setItems(names) { _, which ->
+                val (device, rssi) = candidates[which]
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Pair ${device.address}?")
+                    .setMessage("Check this is YOUR watch and that it has been reset (unlinked in the Withings app, or factory-reset). " +
+                        "Signal $rssi dBm.")
+                    .setPositiveButton("Pair") { _, _ -> runPairing(client, device) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Runs the association sequence and, on success, saves the secret and starts a first sync. */
+    private fun runPairing(client: WatchClient, device: BluetoothDevice) {
+        background("Pairing…") {
+            try {
+                client.connectTo(device)
+                val secret = Pairing.associate(client.wppSession(), ::log)
+                prefs.edit().putString("secret", secret).apply()
+                log("Paired. Secret saved (…${secret.takeLast(4)}).")
+                main.post { startSync() }
+            } catch (e: PairingException) {
+                if (e.alreadyAssociated) log(e.message ?: "Watch is already linked to the Withings app.")
+                else log("Pairing failed: ${e.message}")
+            } catch (e: Exception) {
+                log("Pairing failed: ${e.message}")
+            } finally {
+                client.disconnect()
+            }
         }
     }
 

@@ -26,6 +26,8 @@ object Cmd {
     const val WAM_VASISTAS_GET = 1286
     const val BODY_VASISTAS_GET = 2344
     const val VASISTAS_GET = 2424
+    const val SETUP_FINISHED = 275
+    const val SET_USER = 1282
 }
 
 object Obj {
@@ -54,6 +56,8 @@ object Obj {
     const val HRV = 2520
     const val RESP_RATE = 2521
     const val ACTIVITY_TYPE = 2522
+    const val USER = 1282
+    const val USER_SECRET = 1299
 }
 
 class Tlv(val type: Int, val data: ByteArray) {
