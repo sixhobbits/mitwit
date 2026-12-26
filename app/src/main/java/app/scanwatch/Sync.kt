@@ -3,6 +3,14 @@ package app.scanwatch
 import java.nio.ByteBuffer
 
 /**
+ * Whether opening the app should start a sync: the last one is over an hour old and none was
+ * tried in the last 10 minutes, so a watch that's out of reach isn't searched for each time.
+ * Times are Unix seconds, 0 for never. A time in the future (the clock was changed) is ignored.
+ */
+internal fun autoSyncDue(now: Long, lastSync: Long, lastTry: Long): Boolean =
+    now - lastSync !in 0 until 3600 && now - lastTry !in 0 until 600
+
+/**
  * One sync: authenticate, set the watch clock, read the alarms, battery and the
  * time-series ("vasistas") data, then SYNC_OK.
  *

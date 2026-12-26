@@ -178,6 +178,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         main.post(ticker)
+        autoSync()
     }
 
     override fun onPause() {
@@ -796,12 +797,45 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startSync() = withBluetooth {
+    private fun startSync() {
+        if (busy != null) return
+        if (watchSecret.isEmpty()) return askToPair()
+        withBluetooth { background("Syncing…") { sync(watchSecret) } }
+    }
+
+    /** Syncing needs a paired watch or its secret. Both are set up on the Watch tab, which also shows how pairing goes. */
+    private fun askToPair() {
+        fun openWatchTab() { tab = Tab.WATCH; render(); scroll.scrollTo(0, 0) }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("No watch paired yet")
+            .setMessage(
+                "Pair your watch with MitWit to sync it. That needs a factory reset of the watch.\n\n" +
+                    "If it's linked to the Withings app and you have its secret, enter that on the Watch tab instead: no reset needed.",
+            )
+            .setPositiveButton("Pair a watch") { _, _ -> openWatchTab(); startPairing() }
+            .setNeutralButton("Enter secret") { _, _ -> openWatchTab() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /**
+     * Syncs when the app is opened if the last sync is old enough. Unlike the Sync button it
+     * never asks for anything: without a secret, permissions or Bluetooth it does nothing.
+     */
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun autoSync() {
+        if (busy != null || watchSecret.isEmpty()) return
+        val lastSync = prefs.getString("lastSync", null)?.toLongOrNull() ?: 0L
+        if (!autoSyncDue(System.currentTimeMillis() / 1000, lastSync, lastSyncTry)) return
+        val allowed = listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+            .all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+        if (!allowed || getSystemService(android.bluetooth.BluetoothManager::class.java).adapter?.isEnabled != true) return
         background("Syncing…") { sync(watchSecret) }
     }
 
     /** One sync; call from a worker thread. */
     private fun sync(secret: String) {
+        lastSyncTry = System.currentTimeMillis() / 1000
         Sync(WatchClient(this, ::log), db, { k, v -> prefs.edit().putString(k, v).apply() }, ::log).run(secret)
         // Show the alarms just read from the watch, unless there are unsaved edits.
         main.post { if (!alarmsDirty) alarms = null }
@@ -852,5 +886,7 @@ class MainActivity : Activity() {
         const val CHECKING = "Checking GitHub for a newer release…"
         /** Monday to Friday in the watch's day bits. */
         const val WEEKDAYS = 0x3E
+        /** When a sync was last started, in Unix seconds. Kept across screen rotations, which recreate the activity. */
+        @Volatile private var lastSyncTry = 0L
     }
 }

@@ -57,6 +57,12 @@ GPS noise is handled when stats are computed, from the raw fixes kept in the dat
 fixes worse than 20 m and impossible jumps are dropped, positions are smoothed, distance
 only accrues after moving 4 m, and slower than 0.8 m/s counts as paused.
 
+## Syncing
+
+Opening the app syncs with the watch if the last sync is more than an hour old, Bluetooth is
+on and the watch's secret is saved. The Sync button does it at any time. Nothing syncs while
+the app is closed.
+
 ## What it controls
 
 - Clock: every sync sets the watch to the phone's time and time zone (including the next
