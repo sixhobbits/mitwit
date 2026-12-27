@@ -87,7 +87,7 @@ fun MainActivity.comparison(p: Period, value: (Period) -> Double?, delta: (Doubl
 }
 
 class ActivityScreen(private val a: MainActivity, private val db: Db) {
-    private val goal = 10_000
+    private var goal = WatchOptions.DEFAULT_GOAL
 
     /** Steps for a day, or the average per day (over days with data) for longer periods. */
     private fun steps(p: Period): Double? {
@@ -98,7 +98,10 @@ class ActivityScreen(private val a: MainActivity, private val db: Db) {
     private fun compare(p: Period) =
         a.comparison(p, ::steps, { "%,d".format(it.roundToInt()) }, Better.HIGHER)
 
-    fun build(p: Period, grain: Range, out: LinearLayout) = if (p.range == Range.DAY) day(p.start, out) else span(p, grain, out)
+    fun build(p: Period, grain: Range, out: LinearLayout) {
+        goal = a.savedOptions().stepGoal
+        if (p.range == Range.DAY) day(p.start, out) else span(p, grain, out)
+    }
 
     private fun day(d: LocalDate, out: LinearLayout) {
         val day = db.days(d, d.plusDays(1))[d]

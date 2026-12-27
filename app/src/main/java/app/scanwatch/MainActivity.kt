@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.bluetooth.BluetoothDevice
 import android.text.format.DateFormat
 import android.view.View
 import android.widget.EditText
@@ -25,6 +26,8 @@ import android.widget.TextView
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 
@@ -72,6 +75,16 @@ class MainActivity : Activity() {
     /** Alarms being edited; null means reload from what the last sync read off the watch. */
     private var alarms: MutableList<Alarm>? = null
     private var alarmsDirty = false
+    /** The last sync when the screen was drawn. */
+    private var shownSync: String? = null
+    /** The watch settings page, opened from the Watch tab. */
+    private var settingsOpen = false
+    /** Whether the field to enter a watch secret by hand is unfolded. */
+    private var secretOpen = false
+    /** Watch settings being edited; null shows the saved ones. */
+    private var options: WatchOptions? = null
+    /** Where the hand alignment running on a worker thread waits for the user's answers. */
+    private var handAnswers: LinkedBlockingQueue<HandAnswer>? = null
     private val watchSecret get() = prefs.getString("secret", "") ?: ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,6 +93,8 @@ class MainActivity : Activity() {
         // Data from version 0.1 (JSON files) is re-read from the watch on the next sync.
         File(filesDir, "data").deleteRecursively()
 
+        // Without a watch or any data there's nothing to show yet but how to connect one.
+        if (watchSecret.isEmpty() && db.count("motion").first == 0L) tab = Tab.WATCH
         intent.getStringExtra("tab")?.let { t -> tab = Tab.valueOf(t.uppercase()) }
         val range = intent.getStringExtra("range")?.let { Range.valueOf(it.uppercase()) } ?: Range.DAY
         val date = intent.getStringExtra("date")?.let(LocalDate::parse) ?: LocalDate.now()
@@ -124,12 +139,15 @@ class MainActivity : Activity() {
         RunService.onChange = { if (tab == Tab.RUNS) render() }
         MapService.onChange = { if (tab == Tab.WATCH) render() }
         render()
+        if (watchSecret.isNotEmpty()) SyncJob.schedule(this)
 
         // adb hooks: `--es secret <s>` saves the watch secret, `--ez sync true` starts a sync,
-        // `--ez settime true` sets the watch clock, `--es import <path>` imports an export zip.
+        // `--ez settime true` sets the watch clock, `--es import <path>` imports an export zip,
+        // `--ez setup true` shows the setup pages that follow pairing.
         intent.getStringExtra("secret")?.let { prefs.edit().putString("secret", it).commit() }
         if (intent.getBooleanExtra("sync", false)) startSync()
         if (intent.getBooleanExtra("settime", false)) setWatchTime()
+        if (intent.getBooleanExtra("setup", false)) showSetup(SetupStep.HANDS)
         intent.getStringExtra("import")?.let { path -> importFrom { File(path).inputStream() } }
         if (intent.getBooleanExtra("dumpruns", false)) dumpRuns()
         mapHook(intent)
@@ -177,6 +195,13 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         main.post(ticker)
+        val synced = prefs.getString("lastSync", null)
+        if (synced != shownSync) {
+            // A background sync brought new data since this screen was drawn.
+            if (!alarmsDirty) alarms = null
+            render()
+        }
+        autoSync()
     }
 
     override fun onPause() {
@@ -185,6 +210,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        handAnswers?.offer(HandAnswer.CANCEL)
         RunService.onChange = null
         MapService.onChange = null
         maps.forEach { it.destroyAll() }
@@ -235,15 +261,20 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        shownSync = prefs.getString("lastSync", null)
         renderNav()
         todayPill.visibility = if (tab != Tab.WATCH && tab != Tab.RUNS && !period.containsToday) View.VISIBLE else View.GONE
-        syncPill.text = busy ?: "Sync"
+        syncPill.text = busy ?: if (watchSecret.isEmpty()) "Pair a watch" else "Sync"
         syncPill.alpha = if (busy != null) 0.6f else 1f
         maps.forEach { it.destroyAll() }
         maps.clear()
         body.removeAllViews()
         mapTick = null
-        if (tab == Tab.WATCH) return renderWatch()
+        if (tab == Tab.WATCH) return when {
+            setupStep != null -> renderSetup()
+            settingsOpen -> renderSettings()
+            else -> renderWatch()
+        }
         if (tab == Tab.RUNS) {
             val run = openRunId?.let(db::run)
             return if (run != null) runScreen.detail(run, body) else runScreen.list(body)
@@ -312,7 +343,7 @@ class MainActivity : Activity() {
                 val marker = rounded(if (t == tab) Pal.STEPS else Color.TRANSPARENT, dpf(2)).apply { setSize(dp(28), dp(4)) }
                 setCompoundDrawablesWithIntrinsicBounds(null, marker, null, null)
                 compoundDrawablePadding = dp(8)
-                setOnClickListener { tab = t; render(); scroll.scrollTo(0, 0) }
+                setOnClickListener { tab = t; settingsOpen = false; render(); scroll.scrollTo(0, 0) }
             }, LinearLayout.LayoutParams(0, -2, 1f))
         }
     }
@@ -320,6 +351,76 @@ class MainActivity : Activity() {
     // ---- Watch tab: sync, import, stored data ----
 
     private fun renderWatch() {
+        if (watchSecret.isEmpty()) renderWelcome() else {
+            renderWatchCard()
+            renderAlarms()
+        }
+        body.addView(card("Import Withings data").apply {
+            addView(label("Pick the data_….zip export from Withings (Settings → Download my data). Re-importing is safe.", 14f, Pal.SUB)
+                .apply { setPadding(0, 0, 0, dp(12)) })
+            addView(button("Choose export file", busy == null) {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE); type = "application/zip"
+                }, PICK_ZIP)
+            })
+        })
+        renderMapCard()
+        renderLog()
+        body.addView(card("Stored on this phone").apply {
+            for ((name, table) in listOf("Steps & distance" to "motion", "Sleep stages" to "sleep_state", "Heart rate" to "hr",
+                "HRV" to "hrv", "Temperature" to "temp", "Respiratory rate" to "rr", "SpO2" to "spo2")) {
+                val (n, range) = db.count(table)
+                addView(statRow(name, if (n == 0L) "none" else "${n.toInt().grouped()} · since ${fmtDate(range[0])}"))
+            }
+            addView(label("Nothing leaves this phone. The app only goes online to download a map you pick, or to check GitHub for an update when you tap the button below.", 13f, Pal.SUB)
+                .apply { setPadding(0, dp(10), 0, 0) })
+        })
+        renderUpdateCard()
+    }
+
+    /** Shown until a watch is set up. Pairing comes first; entering a secret is for those who already have one. */
+    private fun renderWelcome() = body.addView(card().apply {
+        addView(label("Connect your ScanWatch", 20f, Pal.TEXT, BOLD))
+        addView(label("See your steps, sleep and heart rate without the Withings app.", 15f, Pal.TEXT)
+            .apply { setPadding(0, dp(4), 0, dp(16)) })
+        addView(button(busy ?: "Pair a watch", busy == null) { startPairing() })
+        addView(label("Needs a factory reset of the watch.", 13f, Pal.SUB).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(8))
+        })
+        addSecretField("I already have its secret", "This is for a watch linked to the Withings app: no reset needed. The README explains how to get its secret from a Bluetooth log.")
+    })
+
+    /** A discreet line that unfolds into a field to enter the secret of a watch. */
+    private fun LinearLayout.addSecretField(title: String, help: String) {
+        addView(label("$title  ${if (secretOpen) "▾" else "›"}", 14f, Pal.SUB, MEDIUM).apply {
+            setPadding(0, dp(10), 0, dp(10))
+            setOnClickListener { if (busy == null) { secretOpen = !secretOpen; render() } }
+        })
+        if (!secretOpen) return
+        addView(label(help, 14f, Pal.SUB).apply { setPadding(0, 0, 0, dp(12)) })
+        val input = EditText(context).apply {
+            hint = "Secret"
+            setTextColor(Pal.TEXT)
+            setHintTextColor(Pal.SUB)
+            isSingleLine = true
+            background = rounded(Pal.CHIP, dpf(12))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        addView(input, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        addView(button("Save and sync", busy == null, primary = false) { saveSecret(input.text.toString().trim()) })
+    }
+
+    /** Saves a secret entered by hand, then syncs, which shows whether it's right. */
+    private fun saveSecret(secret: String) {
+        if (secret.isEmpty()) return
+        prefs.edit().putString("secret", secret).commit()
+        openSettings(false)
+        startSync()
+    }
+
+    private fun renderWatchCard() {
         val last = prefs.getString("lastSync", null)?.toLongOrNull()
         val battery = prefs.getString("battery", null)
         body.addView(card().apply {
@@ -331,55 +432,184 @@ class MainActivity : Activity() {
             addView(hrow().apply {
                 addView(button(busy ?: "Sync now", busy == null) { startSync() },
                     LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
-                addView(button("Set time", busy == null, primary = false) { setWatchTime() }, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(button("⚙", true, primary = false) { openSettings(true) }.apply { contentDescription = "Watch settings" },
+                    LinearLayout.LayoutParams(dp(56), -2))
             })
         })
-        renderAlarms()
-        body.addView(card("Watch secret").apply {
-            val secret = watchSecret
-            addView(label(
-                if (secret.isEmpty()) "Paste the association secret for your watch. See the README for how to get it from a Bluetooth log."
-                else "Saved (…${secret.takeLast(4)}). It's used to recognise and log in to your watch.",
-                14f, Pal.SUB,
-            ).apply { setPadding(0, 0, 0, dp(12)) })
-            val input = EditText(context).apply {
-                hint = "Secret"
-                setTextColor(Pal.TEXT)
-                setHintTextColor(Pal.SUB)
-                isSingleLine = true
-                background = rounded(Pal.CHIP, dpf(12))
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-            }
-            addView(input, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
-            addView(button("Save secret", true) {
-                prefs.edit().putString("secret", input.text.toString().trim()).apply()
-                render()
-            })
-        })
-        body.addView(card("Import Withings data").apply {
-            addView(label("Pick the data_….zip export from Withings (Settings → Download my data). Re-importing is safe.", 14f, Pal.SUB)
-                .apply { setPadding(0, 0, 0, dp(12)) })
-            addView(button("Choose export file", busy == null) {
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE); type = "application/zip"
-                }, PICK_ZIP)
-            })
-        })
-        renderMapCard()
+    }
+
+    private fun renderLog() {
         if (logLines.isNotEmpty()) body.addView(card("Log").apply {
             addView(label(logLines.takeLast(40).joinToString("\n"), 12f, Pal.SUB).apply { typeface = Typeface.MONOSPACE })
         })
-        body.addView(card("Stored on this phone").apply {
-            for ((name, table) in listOf("Steps & distance" to "motion", "Sleep stages" to "sleep_state", "Heart rate" to "hr",
-                "HRV" to "hrv", "Temperature" to "temp", "Respiratory rate" to "rr", "SpO2" to "spo2")) {
-                val (n, range) = db.count(table)
-                addView(statRow(name, if (n == 0L) "none" else "${n.toInt().grouped()} · since ${fmtDate(range[0])}"))
-            }
-            addView(label("Nothing leaves this phone. The app only goes online to download a map you pick, or to check GitHub for an update when you tap the button below.", 13f, Pal.SUB)
-                .apply { setPadding(0, dp(10), 0, 0) })
+    }
+
+    // ---- Setup after pairing ----
+
+    private enum class SetupStep { HANDS, GOAL }
+
+    /** The setup page to show on the Watch tab, null when there's none. Saved, so closing the app doesn't lose it. */
+    private var setupStep: SetupStep?
+        get() = prefs.getString("setup", null)?.let { s -> SetupStep.entries.firstOrNull { it.name == s } }
+        set(step) = prefs.edit().putString("setup", step?.name).apply()
+
+    private fun showSetup(step: SetupStep?) {
+        setupStep = step
+        tab = Tab.WATCH
+        openSettings(false)
+    }
+
+    /** Two pages, each of which can be skipped: everything here is also under ⚙. */
+    private fun renderSetup() {
+        val step = setupStep ?: return
+        body.addView(label("Set up your watch · ${step.ordinal + 1}/${SetupStep.entries.size}", 20f, Pal.TEXT, BOLD).apply {
+            setPadding(dp(4), dp(6), 0, dp(12))
         })
-        renderUpdateCard()
+        when (step) {
+            SetupStep.HANDS -> body.addView(card("Hands").apply {
+                addView(label("Check that the hands are aligned, so the watch shows the right time. They will turn to 12, " +
+                    "and you can correct them with the crown if they're off.", 15f, Pal.TEXT).apply { setPadding(0, 0, 0, dp(16)) })
+                addView(button(busy ?: "Align hands", busy == null) { startAligning { showSetup(SetupStep.GOAL) } })
+                addView(skip("Skip") { showSetup(SetupStep.GOAL) })
+            })
+            SetupStep.GOAL -> body.addView(card("Daily step goal").apply {
+                val o = options ?: savedOptions()
+                addGoal(o)
+                addView(label("This also sets the watch to ${java.util.Locale.forLanguageTag(o.language).getDisplayLanguage(java.util.Locale.ENGLISH)}, " +
+                    "${if (o.metric) "kilometres" else "miles"} and a ${if (o.clock24) "24" else "12"}-hour clock. " +
+                    "You can change all of it later with ⚙ on the Watch tab.", 14f, Pal.SUB).apply { setPadding(0, 0, 0, dp(16)) })
+                addView(button(busy ?: "Save to watch", busy == null) { saveOptions(o) { showSetup(null) } })
+                addView(skip("Skip") { showSetup(null) })
+            })
+        }
+        renderLog()
+    }
+
+    private fun skip(s: String, go: () -> Unit) = button(s, busy == null, primary = false, go = go).apply {
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+    }
+
+    // ---- Watch settings page ----
+
+    private fun openSettings(open: Boolean) {
+        settingsOpen = open
+        secretOpen = false
+        options = null
+        render()
+        scroll.scrollTo(0, 0)
+    }
+
+    /** The settings last saved to the watch, or the phone's own if none were. */
+    internal fun savedOptions(): WatchOptions = prefs.getString("options", null)?.let(WatchOptions::fromJson)
+        ?: WatchOptions.fromPhone(java.util.Locale.getDefault(), DateFormat.is24HourFormat(this))
+
+    private fun edit(new: WatchOptions) {
+        if (busy == null) { options = new; render() }
+    }
+
+    /** The step goal between − and + buttons. */
+    private fun LinearLayout.addGoal(o: WatchOptions) = addView(hrow().apply {
+        fun step(by: Int) = edit(o.copy(stepGoal = (o.stepGoal + by).coerceIn(WatchOptions.GOALS)))
+        addView(button("−", busy == null, primary = false) { step(-500) }.apply { contentDescription = "Lower the goal" },
+            LinearLayout.LayoutParams(dp(56), -2))
+        addView(label(o.stepGoal.grouped(), 22f, Pal.TEXT, BOLD).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(button("+", busy == null, primary = false) { step(500) }.apply { contentDescription = "Raise the goal" },
+            LinearLayout.LayoutParams(dp(56), -2))
+    }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
+
+    private fun renderSettings() {
+        val o = options ?: savedOptions()
+        fun LinearLayout.choice(title: String, names: List<String>, selected: Int, pick: (Int) -> Unit) {
+            addView(label(title, 14f, Pal.SUB).apply { setPadding(0, dp(6), 0, dp(6)) })
+            addView(segmented(names, selected, pick), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
+
+        body.addView(label("‹  Watch", 16f, Pal.TEXT, MEDIUM).apply {
+            setPadding(dp(4), dp(6), 0, dp(10))
+            setOnClickListener { openSettings(false) }
+        })
+        body.addView(card("Display and goal").apply {
+            val languages = WatchOptions.LANGUAGES
+            choice("Language", languages.map { it.uppercase() }, languages.indexOf(o.language)) { edit(o.copy(language = languages[it])) }
+            choice("Distance", listOf("km", "miles"), if (o.metric) 0 else 1) { edit(o.copy(metric = it == 0)) }
+            choice("Clock", listOf("24 h", "12 h"), if (o.clock24) 0 else 1) { edit(o.copy(clock24 = it == 0)) }
+            addView(label("Daily step goal", 14f, Pal.SUB).apply { setPadding(0, dp(6), 0, dp(6)) })
+            addGoal(o)
+            addView(button(busy ?: "Save to watch", busy == null) { saveOptions(o) })
+        })
+        body.addView(card("Time").apply {
+            addView(label("Every sync sets the watch to the phone's time.", 14f, Pal.SUB).apply { setPadding(0, 0, 0, dp(12)) })
+            addView(hrow().apply {
+                addView(button("Align hands", busy == null, primary = false) { startAligning() },
+                    LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
+                addView(button("Set time now", busy == null, primary = false) { setWatchTime() }, LinearLayout.LayoutParams(0, -2, 1f))
+            })
+        })
+        body.addView(card("Watch secret").apply {
+            addView(label("Saved (…${watchSecret.takeLast(4)}). It's used to recognise and log in to your watch.", 14f, Pal.SUB)
+                .apply { setPadding(0, 0, 0, dp(12)) })
+            addView(button("Replace watch", busy == null, primary = false) { startPairing() })
+            addView(label("Your history stays in the app. MitWit will no longer be able to sync the current watch.", 13f, Pal.SUB)
+                .apply { setPadding(0, dp(8), 0, dp(8)) })
+            addSecretField("Enter another secret", "This replaces the saved one. Without a copy of it, MitWit can't sync the watch it belongs to.")
+        })
+        renderLog()
+    }
+
+    /** Aligns the hands with the watch connected throughout, then sets the time so they show it. Runs [onDone] unless cancelled. */
+    private fun startAligning(onDone: () -> Unit = {}) = withWatch {
+        val answers = LinkedBlockingQueue<HandAnswer>()
+        handAnswers = answers
+        background("Connecting…") {
+            val client = WatchClient(this, ::log)
+            client.session(watchSecret) {
+                log("Moving the hands…")
+                val done = alignHands(client.wppSession()) { step -> askAboutHands(step, answers) }
+                WatchSettings(client, ::log).setTime()
+                log(if (done) "Hands aligned" else "Hand alignment cancelled")
+                if (done) main.post(onDone)
+            }
+        }
+    }
+
+    /** Shows the question for [step] and waits for the answer; no answer in [HAND_MINUTES] cancels. Call from a worker thread. */
+    private fun askAboutHands(step: HandStep, answers: LinkedBlockingQueue<HandAnswer>): HandAnswer {
+        val (title, text) = when (step) {
+            HandStep.CHECK -> "Are all hands in place?" to
+                "Wait for the hands to stop. The hour and minute hands should both point at 12, and the small activity hand at 100%."
+            HandStep.HOUR -> "Hand 1/3: Hour hand (short hand)" to
+                "Turn the crown on the watch until the short hand points at 12.\n\n$CROWN_TIP"
+            HandStep.MINUTE -> "Hand 2/3: Minute hand (long hand)" to
+                "Turn the crown until the long hand points at 12.\n\n$CROWN_TIP"
+            HandStep.ACTIVITY -> "Hand 3/3: Activity hand (small dial)" to
+                "Turn the crown until the hand of the small dial points at 100%.\n\n$CROWN_TIP"
+        }
+        log(title)
+        var dialog: android.app.AlertDialog? = null
+        main.post {
+            if (isFinishing || isDestroyed) { answers.offer(HandAnswer.CANCEL); return@post }
+            dialog = android.app.AlertDialog.Builder(this).setTitle(title).setMessage(text).setCancelable(false)
+                .setPositiveButton(if (step == HandStep.CHECK) "Yes" else "Done") { _, _ -> answers.offer(HandAnswer.YES) }
+                .setNegativeButton("Cancel") { _, _ -> answers.offer(HandAnswer.CANCEL) }
+                .apply { if (step == HandStep.CHECK) setNeutralButton("No, adjust") { _, _ -> answers.offer(HandAnswer.NO) } }
+                .show()
+        }
+        val answer = answers.poll(HAND_MINUTES, TimeUnit.MINUTES) ?: HandAnswer.CANCEL
+        main.post { dialog?.dismiss() }
+        return answer
+    }
+
+    /** Sends [wanted] to the watch. Runs [onDone] if it accepted everything. */
+    private fun saveOptions(wanted: WatchOptions, onDone: () -> Unit = {}) = withWatch {
+        background("Saving settings…") {
+            val client = WatchClient(this, ::log)
+            val refused = client.session(watchSecret) { WatchSettings(client, ::log).writeOptions(wanted) }
+            if (refused.isEmpty()) {
+                prefs.edit().putString("options", wanted.toJson()).apply()
+                log("Settings saved")
+                main.post { options = null; onDone() }
+            } else log("Not saved: the watch refused the ${refused.joinToString(" and the ")}")
+        }
     }
 
     // ---- Updates from GitHub Releases ----
@@ -603,10 +833,87 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun setWatchTime() = withBluetooth {
+    private fun setWatchTime() = withWatch {
         background("Setting time…") {
             val client = WatchClient(this, ::log)
             client.session(watchSecret) { WatchSettings(client, ::log).setTime() }
+        }
+    }
+
+    /** Explains how to reset the watch, which it needs before it accepts a new phone, then scans. */
+    private fun startPairing() {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Reset the watch first")
+            .setMessage(
+                "A watch that's still linked to an account refuses to pair. Resetting it ERASES everything on it that " +
+                    "hasn't been synced yet. If the Withings app still works, sync there first.\n\n" +
+                    "1. In the phone's Bluetooth settings, forget the ScanWatch if it's listed.\n" +
+                    "2. On the watch, hold the button for 5 seconds until a menu appears. Keep holding if an ECG or workout screen shows first.\n" +
+                    "3. Press the button until you see \"Factory Reset\", then hold it for 1 second.\n" +
+                    "4. Press 5 times to confirm. This can't be undone.\n" +
+                    "5. Wait for \"Hello!\". If it doesn't appear, the reset failed: do it again.\n\n" +
+                    "Then hold the watch next to the phone. Pairing is experimental and may not work with your watch.",
+            )
+            .setPositiveButton("It's reset, scan") { _, _ -> scanAndPair() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /**
+     * Pairs a reset ScanWatch 2 without the Withings app: scan for nearby watches, let the
+     * user pick and confirm one, associate it, then run a first sync.
+     */
+    private fun scanAndPair() = withBluetooth {
+        background("Scanning for watches…") {
+            val client = WatchClient(this, ::log)
+            val candidates = client.scanForPairing()
+            if (candidates.isEmpty()) log("No watch found nearby. Make sure it's reset and close by, then try again.")
+            else main.post { if (!isFinishing && !isDestroyed) confirmPairing(client, candidates) }
+        }
+    }
+
+    /** Shows the candidate list, then a confirmation dialog, then runs the association. */
+    private fun confirmPairing(client: WatchClient, candidates: List<Pair<BluetoothDevice, Int>>) {
+        val names = candidates.map { (d, rssi) ->
+            "${d.address}  ${rssi} dBm${d.name?.let { "  $it" } ?: ""}"
+        }.toTypedArray()
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Choose your watch")
+            .setItems(names) { _, which ->
+                val (device, rssi) = candidates[which]
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Pair ${device.address}?")
+                    .setMessage("Check this is YOUR watch and that it has been reset (unlinked in the Withings app, or factory-reset). " +
+                        "Signal $rssi dBm." +
+                        (if (rssi < WatchClient.WEAK_PAIRING_RSSI) " That's weak for a watch next to the phone: it may be someone else's." else "") +
+                        if (watchSecret.isEmpty()) "" else "\n\nThis replaces the saved secret (…${watchSecret.takeLast(4)}). Without a copy of it, MitWit can't sync the watch it belongs to.")
+                    .setPositiveButton("Pair") { _, _ -> runPairing(client, device) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Associates the watch, syncs, then opens the setup pages. A secret saved by a pairing that fails partway may still work. */
+    private fun runPairing(client: WatchClient, device: BluetoothDevice) {
+        openSettings(false) // The Watch tab shows how it goes.
+        background("Pairing…") {
+            var saved = false
+            val secret = try {
+                client.exclusive {
+                    client.connectTo(device)
+                    Pairing.associate(client.wppSession(), { prefs.edit().putString("secret", it).commit(); saved = true }, ::log)
+                }
+            } catch (e: Exception) {
+                log("Pairing failed: ${e.message}")
+                if (saved) log("If the watch shows \"Hello!\", pair it again with \"Replace watch\" under ⚙. Otherwise try Sync: it may already have the new secret, which is saved.")
+                return@background
+            } finally {
+                client.disconnect()
+            }
+            log("Starting the first sync…")
+            try { sync(secret) } finally { main.post { showSetup(SetupStep.HANDS) } }
         }
     }
 
@@ -717,12 +1024,44 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startSync() = withBluetooth {
-        background("Syncing…") {
-            Sync(WatchClient(this, ::log), db, { k, v -> prefs.edit().putString(k, v).apply() }, ::log).run(watchSecret)
-            // Show the alarms just read from the watch, unless there are unsaved edits.
-            main.post { if (!alarmsDirty) alarms = null }
-        }
+    private fun startSync() = withWatch {
+        background("Syncing…") { sync(watchSecret) }
+    }
+
+    /** Runs [action] once Bluetooth is ready, or shows how to connect a watch if none is set up yet. */
+    private fun withWatch(action: () -> Unit) {
+        if (busy != null) return
+        if (watchSecret.isEmpty()) showWelcome() else withBluetooth(action)
+    }
+
+    /** The Watch tab, which without a watch starts with how to connect one. */
+    private fun showWelcome() {
+        tab = Tab.WATCH
+        openSettings(false)
+    }
+
+    /**
+     * Syncs when the app is opened if the last sync is old enough. Unlike the Sync button it
+     * never asks for anything: without a secret, permissions or Bluetooth it does nothing.
+     */
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun autoSync() {
+        if (busy != null || watchSecret.isEmpty()) return
+        val lastSync = prefs.getString("lastSync", null)?.toLongOrNull() ?: 0L
+        if (!autoSyncDue(System.currentTimeMillis() / 1000, lastSync, lastSyncTry)) return
+        val allowed = listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+            .all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+        if (!allowed || getSystemService(android.bluetooth.BluetoothManager::class.java).adapter?.isEnabled != true) return
+        background("Syncing…") { sync(watchSecret) }
+    }
+
+    /** One sync; call from a worker thread. */
+    private fun sync(secret: String) {
+        lastSyncTry = System.currentTimeMillis() / 1000
+        SyncJob.schedule(this)
+        Sync(WatchClient(this, ::log), db, { k, v -> prefs.edit().putString(k, v).apply() }, ::log).run(secret)
+        // Show the alarms just read from the watch, unless there are unsaved edits.
+        main.post { if (!alarmsDirty) alarms = null }
     }
 
     private fun importFrom(open: () -> java.io.InputStream) = background("Importing…") {
@@ -770,5 +1109,9 @@ class MainActivity : Activity() {
         const val CHECKING = "Checking GitHub for a newer release…"
         /** Monday to Friday in the watch's day bits. */
         const val WEEKDAYS = 0x3E
+        const val HAND_MINUTES = 5L
+        const val CROWN_TIP = "The watch gives a short vibration for each step the crown moves the hand."
+        /** When a sync was last started, in Unix seconds. Kept across screen rotations, which recreate the activity. */
+        @Volatile private var lastSyncTry = 0L
     }
 }

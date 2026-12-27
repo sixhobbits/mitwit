@@ -21,11 +21,19 @@ object Cmd {
     const val SET_ALARMS = 325
     const val GET_ALARMS = 326
     const val SET_TIME = 1281
+    const val SET_UNIT = 274
+    const val SET_LOCALE = 282
+    const val MOVE_HAND = 284
+    const val START_HANDS = 286
+    const val STOP_HANDS = 287
+    const val SET_GOAL = 1290
     const val BATTERY = 1284
     const val SET_ALARM_ENABLED = 2331
     const val WAM_VASISTAS_GET = 1286
     const val BODY_VASISTAS_GET = 2344
     const val VASISTAS_GET = 2424
+    const val SETUP_FINISHED = 275
+    const val ASSOCIATION_KEYS_SET = 308
 }
 
 object Obj {
@@ -36,6 +44,10 @@ object Obj {
     const val PROBE_CHALLENGE_RESPONSE = 291
     const val APP_PROBE = 298
     const val TIME = 1281
+    const val UNIT = 281
+    const val LOCALE = 289
+    const val MOVE_HAND = 1292
+    const val GOAL = 1297
     const val BATTERY_STATUS = 1284
     const val ALARM = 1298
     const val ALARM_NAME = 1300
@@ -54,6 +66,8 @@ object Obj {
     const val HRV = 2520
     const val RESP_RATE = 2521
     const val ACTIVITY_TYPE = 2522
+    const val ACCOUNT_KEY = 309
+    const val ADV_KEY = 310
 }
 
 class Tlv(val type: Int, val data: ByteArray) {

@@ -13,14 +13,18 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
-import java.nio.ByteBuffer
 import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
-class WatchException(msg: String) : Exception(msg)
+open class WatchException(msg: String) : Exception(msg)
+
+/** A command the watch refused; [code] is the watch's error code (e.g. -5 = already linked). */
+class WatchRejectedException(val command: Int, val code: Long) :
+    WatchException("Watch rejected command $command (error $code)")
 
 /**
  * Talks WPP to a ScanWatch over BLE. Blocking API: call from a worker thread.
@@ -42,15 +46,31 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
     }
 
     private val events = LinkedBlockingQueue<Ev>()
-    private val frames = LinkedBlockingQueue<Frame>()
-    private val assembler = FrameAssembler { frames.put(it) }
 
     private var gatt: BluetoothGatt? = null
     private var ch: BluetoothGattCharacteristic? = null
     private var mtu = 23
 
-    var deviceName = ""
-        private set
+    private val transport = object : Transport {
+        override var onReceive: ((ByteArray) -> Unit)? = null
+        override fun send(bytes: ByteArray) {
+            val g = gatt ?: throw WatchException("Not connected")
+            val c = ch ?: throw WatchException("Not connected")
+            val chunk = mtu - 3
+            var off = 0
+            while (off < bytes.size) {
+                val part = bytes.copyOfRange(off, minOf(off + chunk, bytes.size))
+                val rc = g.writeCharacteristic(c, part, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                if (rc != BluetoothGatt.GATT_SUCCESS) throw WatchException("Write failed ($rc)")
+                await<Ev.Write>("write")
+                off += chunk
+            }
+        }
+    }
+
+    private val wpp = WppSession(transport, log)
+
+    val deviceName: String get() = wpp.deviceName
 
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
@@ -74,7 +94,7 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
-            if (c.uuid == ch?.uuid) assembler.feed(value)
+            if (c.uuid == ch?.uuid) transport.onReceive?.invoke(value)
         }
     }
 
@@ -95,7 +115,11 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
         val adapter = context.getSystemService(BluetoothManager::class.java).adapter
             ?: throw WatchException("No Bluetooth adapter")
         if (!adapter.isEnabled) throw WatchException("Bluetooth is off")
-        val device = scan(adapter, advKey)
+        connectTo(scan(adapter, advKey))
+    }
+
+    /** Connects to a device found by a scan and enables notifications. */
+    fun connectTo(device: BluetoothDevice) {
         val bonded = device.bondState == BluetoothDevice.BOND_BONDED
         log("Connecting to ${device.address} (${if (bonded) "bonded" else "not bonded"})")
         val g = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
@@ -156,105 +180,83 @@ class WatchClient(private val context: Context, private val log: (String) -> Uni
         gatt = null
     }
 
-    fun send(frame: Frame) {
-        val g = gatt ?: throw WatchException("Not connected")
-        val c = ch ?: throw WatchException("Not connected")
-        val bytes = frame.encode()
-        val chunk = mtu - 3
-        var off = 0
-        while (off < bytes.size) {
-            val part = bytes.copyOfRange(off, minOf(off + chunk, bytes.size))
-            val rc = g.writeCharacteristic(c, part, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
-            if (rc != BluetoothGatt.GATT_SUCCESS) throw WatchException("Write failed ($rc)")
-            await<Ev.Write>("write")
-            off += chunk
+    /**
+     * Scans for any nearby watch, for pairing one whose advertise key isn't known. Returns each
+     * watch once with the strongest signal it was seen at, strongest first.
+     */
+    fun scanForPairing(): List<Pair<BluetoothDevice, Int>> {
+        val adapter = context.getSystemService(BluetoothManager::class.java).adapter
+            ?: throw WatchException("No Bluetooth adapter")
+        if (!adapter.isEnabled) throw WatchException("Bluetooth is off")
+        val found = ConcurrentHashMap<BluetoothDevice, Int>()
+        val failure = LinkedBlockingQueue<Int>()
+        val cb = object : ScanCallback() {
+            override fun onScanResult(type: Int, result: ScanResult) { found.merge(result.device, result.rssi, ::maxOf) }
+            override fun onScanFailed(errorCode: Int) { failure.offer(errorCode) }
         }
+        val filters = listOf(ScanFilter.Builder().setServiceData(FD77, ByteArray(0)).build())
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        log("Looking for watches to pair…")
+        adapter.bluetoothLeScanner.startScan(filters, settings, cb)
+        try {
+            failure.poll(PAIRING_SCAN_SECONDS, TimeUnit.SECONDS)?.let { throw WatchException("Bluetooth scan failed (error $it)") }
+        } finally {
+            adapter.bluetoothLeScanner.stopScan(cb)
+        }
+        return found.toList().sortedByDescending { it.second }
+            .onEach { (device, rssi) -> log("Found ${device.address} at $rssi dBm") }
     }
 
-    /** Next frame for [cmd]; answers watch-initiated sync requests and skips unrelated frames. */
-    private fun nextFrame(cmd: Int, timeoutMs: Long = 20000): Frame {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (true) {
-            val left = deadline - System.currentTimeMillis()
-            if (left <= 0) throw WatchException("Timed out waiting for reply to $cmd")
-            val f = frames.poll(left, TimeUnit.MILLISECONDS) ?: continue
-            if (f.channel == 1 && f.cmd == Cmd.SYNC_REQUEST) {
-                send(Frame((1 shl 14) or Cmd.SYNC_REQUEST))
-                continue
-            }
-            if (f.channel != 0) continue
-            if (f.cmd == cmd) return f
-            if (f.cmd == Cmd.ERROR) {
-                val e = f.first(Obj.CMD_ERROR)?.buf()
-                if (e != null && u16(e) == cmd) throw WatchException("Watch rejected command $cmd (error ${e.int})")
-            }
-        }
-    }
+    fun send(frame: Frame) = wpp.send(frame)
+
+    /** The WPP request/response layer, exposed for [Pairing.associate]. */
+    fun wppSession(): WppSession = wpp
 
     /** Sends a request and returns the single reply frame. */
-    fun request(frame: Frame): Frame {
-        send(frame)
-        return nextFrame(frame.cmd)
-    }
+    fun request(frame: Frame): Frame = wpp.request(frame)
 
     /** Sends a request whose reply is a list of frames terminated by a Null TLV. */
-    fun requestList(frame: Frame): List<Frame> {
-        send(frame)
-        val out = ArrayList<Frame>()
-        while (true) {
-            val f = nextFrame(frame.cmd)
-            out.add(f)
-            if (f.has(Obj.NULL)) return out
-        }
-    }
+    fun requestList(frame: Frame): List<Frame> = wpp.requestList(frame)
 
-    /**
-     * Probe and mutual challenge. The watch proves the phone knows the association
-     * secret with SHA1(challenge || mac || secret). We also send the watch a challenge,
-     * as the Withings app does, but don't need to check its answer.
-     */
-    fun authenticate(secret: String) {
-        val appProbe = ByteBuffer.allocate(6).put(1).put(1).putInt(202611020).array()
-        send(Frame(Cmd.PROBE, listOf(Tlv(Obj.APP_PROBE, appProbe), Tlv(2344, byteArrayOf(0x00, 0x25)))))
-
-        val challengeFrame = nextFrame(Cmd.CHALLENGE)
-        val cb = challengeFrame.first(Obj.PROBE_CHALLENGE)?.buf()
-            ?: throw WatchException("Watch sent no challenge")
-        val mac = cb.readLenPrefixed()
-        val challenge = cb.readLenPrefixed()
-        val answer = MessageDigest.getInstance("SHA1").digest(challenge + mac + secret.toByteArray())
-
-        val ours = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        send(Frame(Cmd.CHALLENGE, listOf(
-            Tlv(Obj.PROBE_CHALLENGE_RESPONSE, lenPrefixed(answer)),
-            Tlv(Obj.PROBE_CHALLENGE, lenPrefixed(mac) + lenPrefixed(ours)),
-        )))
-
-        val reply = nextFrame(Cmd.PROBE)
-        val pr = reply.first(Obj.PROBE_REPLY)?.buf() ?: throw WatchException("Authentication failed: no probe reply")
-        pr.int
-        deviceName = String(pr.readLenPrefixed())
-        log("Authenticated with $deviceName")
-
-        request(Frame(Cmd.INITIAL_CONNECT))
-    }
+    /** Probe and mutual challenge; see [WppSession.authenticate]. */
+    fun authenticate(secret: String) = wpp.authenticate(secret)
 
     /** Connects and authenticates, runs [block], then ends the session with SYNC_OK and disconnects. */
     fun <T> session(secret: String, block: () -> T): T {
         if (secret.isEmpty()) throw WatchException("Enter your watch secret on the Watch tab first")
-        connect(secret)
+        return exclusive {
+            try {
+                connect(secret)
+                authenticate(secret)
+                val result = block()
+                request(Frame(Cmd.SYNC_OK))
+                result
+            } finally {
+                disconnect()
+            }
+        }
+    }
+
+    /** Runs [block] once nothing else in the app is using the watch: the daily [SyncJob] may be when the user acts. */
+    fun <T> exclusive(block: () -> T): T {
+        if (!inUse.tryLock()) {
+            log("Waiting for another sync…")
+            inUse.lockInterruptibly()
+        }
         try {
-            authenticate(secret)
-            val result = block()
-            request(Frame(Cmd.SYNC_OK))
-            return result
+            return block()
         } finally {
-            disconnect()
+            inUse.unlock()
         }
     }
 
     companion object {
+        private val inUse = ReentrantLock()
         const val SCAN_SECONDS = 60L
+        /** Every watch in range is wanted, so the pairing scan always takes this long. */
+        const val PAIRING_SCAN_SECONDS = 15L
+        /** Below this signal strength (dBm), a watch found for pairing may be someone else's. */
+        const val WEAK_PAIRING_RSSI = -75
         val FD77: android.os.ParcelUuid = android.os.ParcelUuid.fromString("0000FD77-0000-1000-8000-00805F9B34FB")
     }
 }

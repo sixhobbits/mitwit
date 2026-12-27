@@ -7,7 +7,9 @@ Nothing it reads or records ever leaves the phone. Its only network access is do
 an offline map you pick (see Runs) and, when you tap "Check for updates", asking GitHub for
 the latest release. It never
 deletes data on the watch, so the official Withings app keeps working alongside it if you
-still use it. The only things it changes on the watch are the clock and the alarms.
+still use it. The only things it changes on the watch are the clock and what you set yourself
+(alarms, language, units, step goal), unless
+you pair a reset watch with it (see Connecting your watch), which also gives the watch new keys.
 
 Not affiliated with or endorsed by Withings.
 
@@ -56,10 +58,20 @@ GPS noise is handled when stats are computed, from the raw fixes kept in the dat
 fixes worse than 20 m and impossible jumps are dropped, positions are smoothed, distance
 only accrues after moving 4 m, and slower than 0.8 m/s counts as paused.
 
+## Syncing
+
+Opening the app syncs with the watch if the last sync is more than an hour old, Bluetooth is
+on and the watch's secret is saved. The Sync button does it at any time.
+Also syncs daily when closed.
+
 ## What it controls
 
 - Clock: every sync sets the watch to the phone's time and time zone (including the next
-  daylight-saving change); "Set time" on the Watch tab does only that.
+  daylight-saving change); "Set time now" in the watch settings does only that.
+- Language, distance unit, 12/24-hour clock and daily step goal: under ⚙ on the Watch tab.
+  They start from the phone's settings and are only sent when you tap "Save to watch".
+- Hands: "Align hands" in the same place turns them to 12 and, if they're off, lets you
+  correct each one with the crown.
 - Alarms: each sync reads the alarms from the watch. On the Watch tab you can add, remove,
   turn on or off, retime and set the repeat days of alarms, then "Save to watch". Saving
   replaces the watch's whole alarm list, so the app only lets you edit after it has read
@@ -87,7 +99,31 @@ Releases must be tagged `vX.Y` with the APK attached as `mitwit-X.Y.apk`, and
 `releases/latest` redirect rather than the GitHub API, whose limit of 60 requests an hour
 per IP is easy to exhaust on shared networks.
 
-## Getting your watch secret
+## Connecting your watch
+
+Until a watch is set up, the button at the top right reads "Pair a watch" and opens the Watch
+tab, which offers two ways:
+
+- **Pair a watch**: for any watch, without the Withings app, but it needs a factory reset.
+- **I already have its secret**: for a watch linked to the Withings app, without a reset.
+
+You can also use the app without a watch, to browse an imported Withings export or record runs.
+
+MitWit handles one watch at a time. "Replace watch" under ⚙ on the Watch tab pairs another
+one: your history stays, the new watch's data is added to it, and the previous watch can no
+longer be synced unless you kept a copy of its secret.
+
+### Pairing a reset watch
+
+Tap "Pair a watch", follow the steps to reset it, hold it next to the phone and pick it.
+MitWit generates a secret, gives it to the watch and runs a first sync. It then offers to
+align the hands and set your step goal, along with the phone's language and units.
+
+The Bluetooth link isn't encrypted for a watch paired this way: someone nearby with the
+right equipment could capture the secret during pairing, and your health data during every
+sync.
+
+### Using the secret of a watch linked to the Withings app
 
 The watch only talks to a phone that knows the secret the Withings app set when you paired
 it. The Withings app sends it to the watch in plain text on every sync, so you can read it
@@ -105,7 +141,8 @@ from Android's Bluetooth log:
    ```
 
    It prints `AccountKey: account_id=… klSecret='…'`.
-5. In MitWit, open the Watch tab, paste the klSecret and save. Turn the snoop log off again.
+5. In MitWit, open the Watch tab, tap "I already have its secret", paste the klSecret and tap
+   "Save and sync". Turn the snoop log off again.
 
 The secret changes if you remove and re-add the watch in the Withings app.
 
@@ -131,11 +168,14 @@ keyPassword=…
 - `WatchClient.kt`: finds the watch by the identity in its 0xFD77 advertisement (it uses a
   random Bluetooth address), connects over BLE, and authenticates with
   SHA1(challenge ‖ MAC ‖ secret).
-- `Wpp.kt`: the Withings framing (`01 | cmd | len | [type | len | data]*`).
-- `Settings.kt`: set time (cmd 1281), read alarms (326), write alarms (325) and the
+- `Wpp.kt`: the Withings framing (`01 | cmd | len | [type | len | data]*`);
+  `WppSession.kt`: requests, replies and login on top of it.
+- `Pairing.kt`: pairs a reset watch (cmds 273, 308, 1281, 275).
+- `Settings.kt`: set time (cmd 1281), language (282), units (274), step goal (1290), align the hands (286, 284, 287), read alarms (326), write alarms (325) and the
   overall alarm switch (2331); formats follow Gadgetbridge's Withings support.
 - `Sync.kt`: sets the time, reads alarms, battery, activity/sleep, heart rate, SpO2, temperature, HRV and
   respiratory-rate time series since the last sync.
+- `SyncJob.kt`: the daily sync.
 - `RunService.kt`, `RunStats.kt`, `RunScreen.kt`, `RouteMap.kt`: run recording, filtering
   and stats, the Runs tab, and the offline map.
 - `MapService.kt`: map search and download.
