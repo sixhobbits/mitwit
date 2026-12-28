@@ -52,6 +52,25 @@ download.mapsforge.org listings by `tools/map_index.py`. Downloads come from the
 Esslingen mirror of that server over 8 connections at once, since a single connection is
 slow from South Africa. The download only sends the server the name of the map file.
 
+### Detected runs
+
+Runs you didn't record on the phone are found in the watch's minute-by-minute step counts
+(`RunDetect.kt`): at least 130 steps a minute for 5 minutes or more, with pauses of up to 2
+minutes bridged. They're listed as "Running · detected" under Workouts on the day view and
+counted in the Runs line of longer summaries. Time already covered by an imported Withings
+workout or a GPS run is skipped.
+
+The watch doesn't decide workouts itself. With each minute it sends an activity code (2 means
+"looked like running"); the Withings cloud turns those, and motion features the watch
+uploads, into named workouts. Cycling and swimming aren't marked on the watch at all, so
+they can't be detected without Withings. Checked against 488 Withings-labelled runs from
+2021–2026, cadence alone found as many runs as the watch's running code, and every run of 8
+minutes or more that had step data. 120 steps a minute caught brisk walks.
+
+Most people run at 150–180 steps a minute, but tall or slow runners can drop below 130 and
+power walkers can pass it, so the threshold, minimum length and an on/off switch are on the
+Watch tab under Run detection. Changing them rescans all stored data.
+
 GPS noise is handled when stats are computed, from the raw fixes kept in the database:
 fixes worse than 20 m and impossible jumps are dropped, positions are smoothed, distance
 only accrues after moving 4 m, and slower than 0.8 m/s counts as paused.
@@ -144,6 +163,7 @@ keyPassword=…
 - `Importer.kt`: the Withings export importer.
 - `Period.kt`: ranges, their chart buckets (`buckets(grain)`) and comparisons.
 - `Updater.kt`: the update check and in-app install through `PackageInstaller`.
+- `RunDetect.kt`: finds runs in step cadence; `Db.recomputeDetectedRuns` stores them as workouts.
 
 ## License
 

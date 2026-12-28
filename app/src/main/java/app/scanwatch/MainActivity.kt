@@ -133,6 +133,11 @@ class MainActivity : Activity() {
         intent.getStringExtra("import")?.let { path -> importFrom { File(path).inputStream() } }
         if (intent.getBooleanExtra("dumpruns", false)) dumpRuns()
         mapHook(intent)
+        // Data stored before run detection existed (0.9) gets scanned once.
+        if (!prefs.getBoolean("runsScanned", false)) background("Finding runs…") {
+            db.recomputeDetectedRuns(runConfig)
+            prefs.edit().putBoolean("runsScanned", true).apply()
+        }
     }
 
     /** adb hook `--es map <path> [--ed lat <lat> --ed lon <lon>]`: downloads a map (or the area around a point). */
@@ -366,6 +371,7 @@ class MainActivity : Activity() {
                 }, PICK_ZIP)
             })
         })
+        renderRunDetectCard()
         renderMapCard()
         if (logLines.isNotEmpty()) body.addView(card("Log").apply {
             addView(label(logLines.takeLast(40).joinToString("\n"), 12f, Pal.SUB).apply { typeface = Typeface.MONOSPACE })
@@ -719,7 +725,10 @@ class MainActivity : Activity() {
 
     private fun startSync() = withBluetooth {
         background("Syncing…") {
+            val before = db.newest("motion")
             Sync(WatchClient(this, ::log), db, { k, v -> prefs.edit().putString(k, v).apply() }, ::log).run(watchSecret)
+            val runs = db.recomputeDetectedRuns(runConfig, before)
+            if (runs > 0) log("Detected $runs run${if (runs == 1) "" else "s"}")
             // Show the alarms just read from the watch, unless there are unsaved edits.
             main.post { if (!alarmsDirty) alarms = null }
         }
@@ -727,6 +736,50 @@ class MainActivity : Activity() {
 
     private fun importFrom(open: () -> java.io.InputStream) = background("Importing…") {
         open().use { Importer(db, ::log).run(it) }
+        db.recomputeDetectedRuns(runConfig)
+    }
+
+    // ---- Run detection ----
+
+    private val runConfig get() = RunDetect.Config.load(prefs)
+
+    private fun renderRunDetectCard() = body.addView(card("Run detection").apply {
+        val cfg = runConfig
+        addView(label(
+            "Adds runs you didn't record on the phone, found from your step rate: at least ${cfg.minCadence} steps a minute " +
+                "for ${cfg.minMinutes} minutes or more. Most people run at 150–180 steps a minute and walk at under 130. " +
+                "If brisk walks show up as runs, raise the step rate; if runs are missed, lower it.",
+            14f, Pal.SUB,
+        ).apply { setPadding(0, 0, 0, dp(12)) })
+        fun change(next: RunDetect.Config) {
+            next.save(prefs)
+            background("Finding runs…") {
+                db.recomputeDetectedRuns(next)
+                log("Run detection: ${db.countWorkouts(Workout.DETECTED, 0)} runs found")
+            }
+        }
+        addView(hrow().apply {
+            setPadding(0, 0, 0, dp(10))
+            addView(label("Detect runs", 16f, Pal.TEXT), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(chip(if (cfg.enabled) "On" else "Off", cfg.enabled) { change(cfg.copy(enabled = !cfg.enabled)) })
+        })
+        if (!cfg.enabled) return@apply
+        addView(stepper("Steps a minute", cfg.minCadence, 5, RunDetect.CADENCE_RANGE) { change(cfg.copy(minCadence = it)) })
+        addView(stepper("Minimum minutes", cfg.minMinutes, 1, RunDetect.MINUTES_RANGE) { change(cfg.copy(minMinutes = it)) })
+        val since = System.currentTimeMillis() / 1000 - 90 * 86400
+        addView(statRow("Detected in the last 90 days", db.countWorkouts(Workout.DETECTED, since).toString()))
+        addView(label("Detected runs appear under Workouts on the Activity tab's day view.", 13f, Pal.SUB)
+            .apply { setPadding(0, dp(6), 0, 0) })
+    })
+
+    /** "Label   − value +" row; taps move [value] by [step] within [range]. */
+    private fun stepper(name: String, value: Int, step: Int, range: IntRange, set: (Int) -> Unit) = hrow().apply {
+        setPadding(0, 0, 0, dp(10))
+        addView(label(name, 16f, Pal.TEXT), LinearLayout.LayoutParams(0, -2, 1f))
+        addView(chip("−", false) { if (value - step in range) set(value - step) })
+        addView(label(value.toString(), 16f, Pal.TEXT, MEDIUM).apply { gravity = Gravity.CENTER },
+            LinearLayout.LayoutParams(dp(56), -2))
+        addView(chip("+", false) { if (value + step in range) set(value + step) })
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {

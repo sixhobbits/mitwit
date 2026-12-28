@@ -125,9 +125,18 @@ class Importer(private val db: Db, private val progress: (String) -> Unit) {
         return n
     }
 
-    /** activities.csv: from, to, …, type, Data (JSON with steps, distance, calories, hr_average). */
+    /**
+     * activities.csv: from, to, …, type, Data (JSON with steps, distance, calories, hr_average).
+     * Withings often lists one workout twice with the same start, once as its real type and once
+     * as "Multi Sport"; the specific type wins whichever order they come in.
+     */
     private fun activities(db: SQLiteDatabase, csv: Csv): Long {
-        val st: SQLiteStatement = db.compileStatement("INSERT OR REPLACE INTO workout VALUES(?,?,?,?,?,?,?)")
+        val st: SQLiteStatement = db.compileStatement(
+            "INSERT INTO workout(start, `end`, type, steps, dist, kcal, hr_avg, source) VALUES(?,?,?,?,?,?,?,'import')" +
+                " ON CONFLICT(start) DO UPDATE SET `end` = excluded.`end`, type = excluded.type, steps = excluded.steps," +
+                " dist = excluded.dist, kcal = excluded.kcal, hr_avg = excluded.hr_avg, source = excluded.source" +
+                " WHERE excluded.type != '$MULTI_SPORT' OR workout.type = '$MULTI_SPORT' OR workout.source != 'import'",
+        )
         var n = 0L
         csv.next()
         while (true) {
@@ -151,6 +160,10 @@ class Importer(private val db: Db, private val progress: (String) -> Unit) {
         if (inner.isBlank()) return DoubleArray(0)
         val parts = inner.split(',')
         return DoubleArray(parts.size) { parts[it].trim().toDoubleOrNull() ?: 0.0 }
+    }
+
+    private companion object {
+        const val MULTI_SPORT = "Multi Sport"
     }
 }
 

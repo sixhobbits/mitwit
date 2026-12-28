@@ -132,7 +132,7 @@ class ActivityScreen(private val a: MainActivity, private val db: Db) {
                     if (w.dist > 0) add("%.1f km".format(w.dist / 1000))
                     if (w.kcal > 0) add("${w.kcal.roundToInt()} kcal")
                 }
-                addView(a.label(w.type, 16f, Pal.TEXT, MEDIUM).apply { setPadding(0, a.dp(6), 0, 0) })
+                addView(a.label(if (w.detected) "${w.type} · detected" else w.type, 16f, Pal.TEXT, MEDIUM).apply { setPadding(0, a.dp(6), 0, 0) })
                 addView(a.label(bits.joinToString(" · "), 14f, Pal.SUB).apply { setPadding(0, 0, 0, a.dp(6)) })
             }
         })
@@ -166,6 +166,8 @@ class ActivityScreen(private val a: MainActivity, private val db: Db) {
                 addView(a.statRow("Best ${grain.label.lowercase()}", "${bucketName(p, Period(grain, start))} · ${perDay(ds).grouped()}/day"))
             }
             data.maxByOrNull { it.steps }?.let { addView(a.statRow("Best day", "${bucketName(p, Period(Range.DAY, it.day))} · ${it.steps.grouped()}")) }
+            val runs = db.workouts(db.epoch(p.start), db.epoch(p.end)).filter { it.type.contains(Workout.RUNNING) }
+            if (runs.isNotEmpty()) addView(a.statRow("Runs", "${runs.size.grouped()} · %,.1f km".format(runs.sumOf { it.dist } / 1000)))
             addView(a.statRow("Distance", "%,.1f km".format(data.sumOf { it.dist } / 1000)))
             addView(a.statRow("Active calories", "${data.sumOf { it.kcal }.roundToInt().grouped()} kcal"))
         })

@@ -20,7 +20,14 @@ data class Night(
 }
 
 data class Day(val day: LocalDate, val steps: Int, val dist: Double, val kcal: Double)
-data class Workout(val start: Long, val end: Long, val type: String, val steps: Int, val dist: Double, val kcal: Double, val hrAvg: Int)
+/** [source] is "import" (Withings export) or "detected" (found by [RunDetect] in synced data). */
+data class Workout(val start: Long, val end: Long, val type: String, val steps: Int, val dist: Double, val kcal: Double, val hrAvg: Int, val source: String) {
+    val detected get() = source == DETECTED
+    companion object {
+        const val DETECTED = "detected"
+        const val RUNNING = "Running"
+    }
+}
 data class Stage(val t: Long, val d: Int, val state: Int)
 data class Point(val t: Long, val v: Double)
 /** Daily summary of a time series: average with min and max. */
@@ -33,7 +40,7 @@ data class Band(val day: LocalDate, val avg: Double, val min: Double, val max: D
  * second. `daily` holds per-day totals (Withings' own aggregates for imported days,
  * recomputed from minute data for synced days) and `night` one row per sleep session.
  */
-class Db(context: Context) : SQLiteOpenHelper(context, "scanwatch.db", null, 2) {
+class Db(context: Context) : SQLiteOpenHelper(context, "scanwatch.db", null, 3) {
 
     val zone: ZoneId get() = ZoneId.systemDefault()
 
@@ -51,13 +58,15 @@ class Db(context: Context) : SQLiteOpenHelper(context, "scanwatch.db", null, 2) 
                 " wakeups INTEGER, latency INTEGER, hr_avg INTEGER, hr_min INTEGER, hr_max INTEGER, source TEXT," +
                 " PRIMARY KEY(start, `end`))",
             "CREATE INDEX night_end ON night(`end`)",
-            "CREATE TABLE workout(start INTEGER PRIMARY KEY, `end` INTEGER, type TEXT, steps INTEGER, dist REAL, kcal REAL, hr_avg INTEGER)",
+            "CREATE TABLE workout(start INTEGER PRIMARY KEY, `end` INTEGER, type TEXT, steps INTEGER, dist REAL, kcal REAL, hr_avg INTEGER," +
+                " source TEXT NOT NULL DEFAULT 'import')",
         ).forEach(db::execSQL)
         createRunTables(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createRunTables(db)
+        if (oldVersion < 3) db.execSQL("ALTER TABLE workout ADD COLUMN source TEXT NOT NULL DEFAULT 'import'")
     }
 
     /**
@@ -172,13 +181,52 @@ class Db(context: Context) : SQLiteOpenHelper(context, "scanwatch.db", null, 2) 
     fun workouts(from: Long, to: Long): List<Workout> {
         val out = ArrayList<Workout>()
         readableDatabase.rawQuery(
-            "SELECT start, `end`, type, steps, dist, kcal, hr_avg FROM workout WHERE start >= ? AND start < ? ORDER BY start",
+            "SELECT start, `end`, type, steps, dist, kcal, hr_avg, source FROM workout WHERE start >= ? AND start < ? ORDER BY start",
             arrayOf(from.toString(), to.toString()),
         ).use {
-            while (it.moveToNext()) out.add(Workout(it.getLong(0), it.getLong(1), it.getString(2), it.getInt(3), it.getDouble(4), it.getDouble(5), it.getInt(6)))
+            while (it.moveToNext()) out.add(Workout(it.getLong(0), it.getLong(1), it.getString(2), it.getInt(3), it.getDouble(4), it.getDouble(5), it.getInt(6), it.getString(7)))
         }
         return out
     }
+
+    /**
+     * Replaces detected runs from [fromT] on with what [cfg] finds in the motion table now.
+     * Time already covered by an imported workout or a GPS run is skipped, so a run is never
+     * listed twice. Returns how many runs were stored.
+     */
+    fun recomputeDetectedRuns(cfg: RunDetect.Config, fromT: Long = 0): Int {
+        val from = (fromT - 3600).coerceAtLeast(0)
+        val samples = ArrayList<RunDetect.Sample>()
+        if (cfg.enabled) readableDatabase.rawQuery(
+            "SELECT t, d, steps FROM motion WHERE t >= ? AND steps > 0 ORDER BY t", arrayOf(from.toString()),
+        ).use { while (it.moveToNext()) samples.add(RunDetect.Sample(it.getLong(0), it.getLong(1), it.getInt(2))) }
+        val found = RunDetect.detect(samples, cfg)
+        return tx { db ->
+            db.execSQL("DELETE FROM workout WHERE source = ? AND start >= ?", arrayOf(Workout.DETECTED, from))
+            var n = 0
+            for ((start, end) in found) {
+                val args = arrayOf(end.toString(), start.toString())
+                val taken = db.rawQuery("SELECT 1 FROM workout WHERE start < ? AND `end` > ? LIMIT 1", args).use { it.moveToFirst() } ||
+                    db.rawQuery("SELECT 1 FROM run WHERE start < ? AND COALESCE(`end`, start) > ? LIMIT 1", args).use { it.moveToFirst() }
+                if (taken) continue
+                val range = arrayOf(start.toString(), end.toString())
+                val m = db.rawQuery("SELECT SUM(steps), SUM(dist), SUM(kcal) FROM motion WHERE t >= ? AND t < ?", range)
+                    .use { it.moveToFirst(); Triple(it.getLong(0), it.getDouble(1), it.getDouble(2)) }
+                val hr = db.rawQuery("SELECT AVG(bpm) FROM hr WHERE t >= ? AND t < ? AND bpm > 0", range)
+                    .use { it.moveToFirst(); it.getInt(0) }
+                db.execSQL(
+                    "INSERT OR REPLACE INTO workout(start, `end`, type, steps, dist, kcal, hr_avg, source) VALUES(?,?,?,?,?,?,?,?)",
+                    arrayOf(start, end, Workout.RUNNING, m.first, m.second, m.third, hr, Workout.DETECTED),
+                )
+                n++
+            }
+            n
+        }
+    }
+
+    fun countWorkouts(source: String, fromT: Long): Int =
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM workout WHERE source = ? AND start >= ?", arrayOf(source, fromT.toString()))
+            .use { it.moveToFirst(); it.getInt(0) }
 
     // ---- Sleep ----
 
