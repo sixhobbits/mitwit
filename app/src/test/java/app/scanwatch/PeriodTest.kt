@@ -1,12 +1,22 @@
 package app.scanwatch
 
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import java.time.LocalDate
+import java.util.Locale
 
 class PeriodTest {
+    private val systemLocale = Locale.getDefault()
+
+    /** Labels follow the system language; these tests expect English. */
+    @Before fun useEnglish() = Locale.setDefault(Locale.US)
+
+    @After fun restoreLocale() = Locale.setDefault(systemLocale)
+
     private val day = LocalDate.of(2026, 6, 17)
 
     @Test fun multiYearRangesEndWithTheYearOfTheDay() {
